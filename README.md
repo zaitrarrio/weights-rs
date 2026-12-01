@@ -38,6 +38,11 @@ Options for every subcommand:
 On a fresh GPU box (no Rust toolchain), boot scripts download the prebuilt
 static binary instead of building it.
 
+Releases carry the binary for x86_64 and aarch64 Linux (static musl) and aarch64 macOS as
+`weights-<version>-<target>.tar.gz` with a `.sha256`, plus the bare `weights-x86_64-linux` the boot
+scripts download. Versions and release notes come from Conventional Commit PR titles
+(`feat:`, `fix:`, `perf:`, `!` for breaking) through semantic-release.
+
 ## Library
 
 ```rust
