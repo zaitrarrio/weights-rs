@@ -1,0 +1,148 @@
+# Releases: semantic-release reads the Conventional Commits on main, picks the
+# version, tags vX.Y.Z and writes the release notes into a DRAFT GitHub release
+# (.releaserc.json). The binaries are then built from that tag with the version
+# stamped in (scripts/release/stamp-version.sh), attached to the draft, and the
+# draft is published once every asset is there, so nobody sees a release with
+# missing downloads. Nothing is pushed back to main.
+#
+# If a build job fails, fix the cause and re-run the failed jobs of this run:
+# the tag exists, so a new push to main would release the next version instead
+# and leave this draft behind.
+name: release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# One release at a time, queued rather than cancelled: a second push waits for
+# the first to publish before semantic-release looks at the tags again.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write # the tag and the draft release
+    outputs:
+      released: ${{ steps.release.outputs.released }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # semantic-release reads every tag and commit since
+
+      - name: a baseline vX.Y.Z tag exists
+        # Without one semantic-release starts at 1.0.0 whatever Cargo.toml says.
+        run: |
+          if ! git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' > /dev/null 2>&1; then
+            echo "::error::no vX.Y.Z tag is reachable from this commit, so semantic-release would release 1.0.0. Tag the current version once (git tag v0.1.0 <commit on main> && git push origin v0.1.0), then re-run."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: install the pinned release tooling
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: semantic-release
+        id: release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: npx semantic-release
+
+  binaries:
+    needs: version
+    if: needs.version.outputs.released == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: write # upload to the draft release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux x86_64 (static), os: ubuntu-24.04, target: x86_64-unknown-linux-musl, musl: true }
+          - { name: linux aarch64 (static), os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, musl: true }
+          - { name: macOS aarch64, os: macos-14, target: aarch64-apple-darwin, musl: false }
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.tag }}
+
+      - if: matrix.musl
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+
+      - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+
+      - run: scripts/release/stamp-version.sh "$VERSION"
+
+      - run: cargo build --release --locked --target ${{ matrix.target }} -p weights-cli
+
+      - name: the binary reports the tag's version
+        shell: bash
+        run: |
+          got="$(target/${{ matrix.target }}/release/weights --version)"; echo "$got"
+          [[ "$got" == *" $VERSION" ]]
+
+      - name: package and attach to the draft release
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="weights-$VERSION-${{ matrix.target }}"
+          mkdir "$pkg"
+          cp "target/${{ matrix.target }}/release/weights" README.md "$pkg"/
+          tar -czf "$pkg.tar.gz" "$pkg"
+          assets=("$pkg.tar.gz")
+          if [ "${{ matrix.target }}" = x86_64-unknown-linux-musl ]; then
+            # The name the Vast / RunPod boot scripts download (H3_WEIGHTS_URL).
+            cp target/${{ matrix.target }}/release/weights weights-x86_64-linux
+            assets+=(weights-x86_64-linux)
+          fi
+          for f in "${assets[@]}"; do
+            if command -v sha256sum > /dev/null; then sha256sum "$f" > "$f.sha256"; else shasum -a 256 "$f" > "$f.sha256"; fi
+          done
+          gh release upload "$TAG" "${assets[@]}" "${assets[@]/%/.sha256}" --clobber
+
+  publish:
+    needs: [version, binaries]
+    if: needs.version.outputs.released == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: every asset is attached
+        run: |
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort | tee assets.txt
+          test -s assets.txt
+          for t in x86_64-unknown-linux-musl aarch64-unknown-linux-musl aarch64-apple-darwin; do
+            grep -qx "weights-${TAG#v}-$t.tar.gz" assets.txt
+          done
+          grep -qx weights-x86_64-linux assets.txt
+      - name: publish the release
+        run: gh release edit "$TAG" --draft=false --latest
