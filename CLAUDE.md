@@ -63,7 +63,11 @@ State and invariants only.
   0.1.0, nothing is pushed back to `main`, `weights --version` is the tag)
   and attached, and the draft is published only when every asset is there.
   Assets: `weights-<version>-<target>.tar.gz` for x86_64 / aarch64 Linux (static musl) and aarch64 macOS, plus the bare `weights-x86_64-linux` the boot scripts download (`H3_WEIGHTS_URL`), each with a `.sha256`. A failed build job is
-  re-run from the Actions tab; a new push would release the next version and
-  strand the draft. A repo with no `vX.Y.Z` tag makes the workflow stop
+  re-run from the Actions tab; a new releasing push would release the next
+  version and strand the draft. A re-run keeps the run's workflow file, so a
+  cause in the file is fixed by a commit that releases nothing (`ci:`): a
+  run with no new version finishes the newest tag's release while it is a
+  draft (v0.2.0's macOS job failed on the retired `macos-14` runner;
+  `macos-15` now). A repo with no `vX.Y.Z` tag makes the workflow stop
   rather than release 1.0.0: tag the current version once. Untested until
   the first release runs; the first one is the test.
