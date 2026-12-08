@@ -2,7 +2,8 @@
 
 Parallel, resumable, ranged transfers of model weight trees: R2 / S3
 presigned URLs, Hugging Face `resolve` URLs, and local copies (a network
-volume onto local disk). Shared by h3-rs, fastwan-rs and fastvideo-rs.
+volume onto local disk). Shared by h3-rs, fastwan-rs and fastvideo-rs; the
+longlive-studio host links the crate.
 
 Every file is cut into ranges (64 MiB by default) and the ranges of *all*
 files share one pool of workers, so a single 10 GB shard comes down over many
@@ -10,6 +11,9 @@ connections at once instead of one, and a tree of many small files keeps
 every worker busy. Ranges are written in place into `DEST.part`, which is
 renamed when complete; finished ranges are recorded in `DEST.part.done`, so a
 rerun fetches only what is missing, and a file already at its size is skipped.
+A file given with its SHA-256 is hashed once all its ranges are in, before the
+rename; on a mismatch the part file and its record are removed and the file
+fails (the next run starts it over).
 
 ## CLI
 
@@ -18,9 +22,17 @@ cargo install --git https://github.com/zaitrarrio/weights-rs weights-cli
 ```
 
 ```bash
-weights get URL_OR_PATH DEST [--size N]
-weights plan PLAN [--root DIR]          # lines: SOURCE [SIZE] DEST; "-" reads stdin
+weights get URL_OR_PATH DEST [--size N] [--sha256 HEX]
+weights plan PLAN [--root DIR]          # lines: SOURCE [SIZE] DEST [sha256=HEX]; "-" reads stdin
 weights copy PATH... --from ROOT --to DIR
+```
+
+A plan line is `SOURCE DEST` or `SOURCE SIZE DEST`, optionally followed by
+`sha256=` and the file's 64 hex digits:
+
+```text
+https://r2.example/w/model.safetensors?X-Amz-Signature=… 26843545600 w/model.safetensors sha256=9f86d0…
+/runpod-volume/w/config.json w/config.json
 ```
 
 Options for every subcommand:
@@ -33,7 +45,10 @@ Options for every subcommand:
   3× the recent ranges' time at under a third of their median rate, is cut.
   The part of its range not yet written is requested again on a new
   connection. R2 now and then serves one GET at 1-3 MB/s for minutes.
-- `--progress` seconds between progress lines (10).
+- `--progress` seconds between progress lines (10);
+- `-H 'Name: value'` an extra header on every HTTP request, size probes
+  included (repeatable), e.g. `-H "Authorization: Bearer $TOKEN"`. Values
+  are never logged; ureq does not forward `Authorization` across a redirect.
 
 On a fresh GPU box (no Rust toolchain), boot scripts download the prebuilt
 static binary instead of building it.
@@ -48,13 +63,34 @@ scripts download. Versions and release notes come from Conventional Commit PR ti
 ```rust
 let items = weights::read_plan(Path::new("plan.txt"), Some(Path::new("/w")))?;
 let stats = weights::fetch(&items, &weights::Options::default())?;
+
+// One file with its hash, a bearer token, progress and a cancel switch.
+let item = weights::Item::new(weights::Source::parse(url), dest, Some(size)).with_sha256(hex);
+let mut opts = weights::Options::default();
+opts.headers.add("Authorization", &format!("Bearer {token}"))?;
+opts.cancel = Some(cancel.clone()); // Arc<AtomicBool>
+opts.on_event = Some(Arc::new(|e| match e {
+    weights::Event::Range { item, bytes } => { /* a range of `bytes` recorded */ }
+    weights::Event::Verifying { item } => { /* hashing */ }
+    weights::Event::Done { item } => { /* renamed into place */ }
+    _ => {}
+}));
+weights::fetch(&[item], &opts)?;
 ```
 
 - **Plans:** `weights::tree_items` lists a local tree under a root (paths
   outside it are refused), and `weights::plan_items` parses the plan format.
 - **Presigned URLs:** probed with a one-byte range GET, since their signature
   does not allow a HEAD.
-- **Errors:** never contain a URL's query string, so signatures stay out of
-  logs.
+- **Verification:** `Item::sha256`; a destination already at its size is
+  skipped without hashing.
+- **Headers:** `Options::headers` (`Headers::add` / `add_line`); `Debug`
+  prints the names only.
+- **Progress and cancel:** `Options::on_event` gets an `Event` per recorded
+  range, per hash and per renamed file; `Options::cancel` stops the ranges in
+  flight at their next read (finished ranges stay recorded) and `fetch` fails
+  with "cancelled".
+- **Errors:** never contain a URL's query string or a header value, so
+  signatures and tokens stay out of logs.
 - **Proxies:** HTTP(S) goes through the environment's proxy unless
   `NO_PROXY` matches the host.

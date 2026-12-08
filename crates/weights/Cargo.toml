@@ -8,7 +8,9 @@ repository.workspace = true
 
 [dependencies]
 anyhow = "1"
+sha2 = "0.10"
 ureq = { version = "2.12", default-features = false, features = ["tls", "native-certs"] }
 
 [dev-dependencies]
+sha2 = "0.10"
 tiny_http = "0.12"

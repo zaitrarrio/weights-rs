@@ -2,9 +2,9 @@
 //! requests or ignore ranges), and local copies.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use weights::{Item, Options, Source, fetch, plan_items, tree_items};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use weights::{Event, Headers, Item, Options, Source, fetch, plan_items, tree_items};
 
 fn data(n: usize, seed: u64) -> Vec<u8> {
     let mut x = seed
@@ -48,13 +48,27 @@ impl std::io::Read for Slow {
 struct Server {
     url: String,
     requests: Arc<AtomicUsize>,
+    /// The `Authorization` header of every request (`None` when absent).
+    auth_seen: Arc<Mutex<Vec<Option<String>>>>,
 }
 
 fn serve(files: Vec<(&'static str, Vec<u8>)>, mode: Mode) -> Server {
+    serve_auth(files, mode, None)
+}
+
+/// With `auth`, a request without exactly that `Authorization` header gets a
+/// 401 whose body echoes the header it carried.
+fn serve_auth(
+    files: Vec<(&'static str, Vec<u8>)>,
+    mode: Mode,
+    auth: Option<&'static str>,
+) -> Server {
     let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
     let url = format!("http://{}", server.server_addr().to_ip().unwrap());
     let requests = Arc::new(AtomicUsize::new(0));
     let count = requests.clone();
+    let auth_seen = Arc::new(Mutex::new(Vec::new()));
+    let seen = auth_seen.clone();
     let files: Vec<(String, Arc<Vec<u8>>)> = files
         .into_iter()
         .map(|(n, d)| (format!("/{n}"), Arc::new(d)))
@@ -64,6 +78,19 @@ fn serve(files: Vec<(&'static str, Vec<u8>)>, mode: Mode) -> Server {
         for req in server.incoming_requests() {
             let n = count.fetch_add(1, Ordering::SeqCst) + 1;
             let path = req.url().split('?').next().unwrap().to_string();
+            let got = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Authorization"))
+                .map(|h| h.value.as_str().to_string());
+            seen.lock().unwrap().push(got.clone());
+            if let Some(want) = auth
+                && got.as_deref() != Some(want)
+            {
+                let body = format!("denied: {}", got.unwrap_or_default());
+                let _ = req.respond(tiny_http::Response::from_string(body).with_status_code(401));
+                continue;
+            }
             let Some((_, body)) = files.iter().find(|(p, _)| *p == path) else {
                 let _ = req.respond(tiny_http::Response::empty(404));
                 continue;
@@ -133,7 +160,11 @@ fn serve(files: Vec<(&'static str, Vec<u8>)>, mode: Mode) -> Server {
             }
         }
     });
-    Server { url, requests }
+    Server {
+        url,
+        requests,
+        auth_seen,
+    }
 }
 
 fn tmp(name: &str) -> PathBuf {
@@ -151,6 +182,7 @@ fn opts(chunk: u64, jobs: usize) -> Options {
         progress_s: 0,
         read_timeout_s: 2,
         slow_after_s: 0.0,
+        ..Options::default()
     }
 }
 
@@ -171,16 +203,19 @@ fn ranged_download_of_several_files_is_exact() {
             src: Source::Url(format!("{}/a.bin?X-Amz-Signature=secret", s.url)),
             dest: dir.join("x/a.bin"),
             size: None,
+            sha256: None,
         },
         Item {
             src: Source::Url(format!("{}/b.bin", s.url)),
             dest: dir.join("b.bin"),
             size: Some(b.len() as u64),
+            sha256: None,
         },
         Item {
             src: Source::Url(format!("{}/c.bin", s.url)),
             dest: dir.join("c.bin"),
             size: Some(0),
+            sha256: None,
         },
     ];
     let st = fetch(&items, &opts(256 << 10, 8)).unwrap();
@@ -217,6 +252,7 @@ fn failed_and_truncated_ranges_are_retried() {
             src: Source::Url(format!("{}/a.bin", s.url)),
             dest: dir.join("a.bin"),
             size: Some(a.len() as u64),
+            sha256: None,
         }];
         let st = fetch(&items, &opts(100_000, 4)).unwrap();
         assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
@@ -237,6 +273,7 @@ fn a_server_without_ranges_is_read_in_one_stream() {
         src: Source::Url(format!("{}/a.bin", s.url)),
         dest: dir.join("a.bin"),
         size: None,
+        sha256: None,
     }];
     fetch(&items, &opts(64 << 10, 8)).unwrap();
     assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
@@ -260,6 +297,7 @@ fn an_interrupted_transfer_resumes_only_the_missing_ranges() {
         src: Source::Url(format!("{}/a.bin", s.url)),
         dest: dest.clone(),
         size: Some(a.len() as u64),
+        sha256: None,
     }];
     let st = fetch(&items, &opts(chunk as u64, 3)).unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), a);
@@ -323,6 +361,27 @@ fn plans_parse_with_and_without_sizes() {
         )
     );
     assert!(plan_items("a b c d\n", None).is_err());
+    // An optional trailing sha256 token; the old forms are unchanged.
+    let h = "AB".repeat(32);
+    let p = plan_items(
+        &format!("https://r2.example/a 5 a.bin sha256={h}\n/vol/b b.bin sha256={h}\n"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        (p[0].size, p[0].dest.clone(), p[0].sha256.clone()),
+        (
+            Some(5),
+            PathBuf::from("a.bin"),
+            Some(h.to_ascii_lowercase())
+        )
+    );
+    assert_eq!(
+        (p[1].size, p[1].dest.clone(), p[1].sha256.clone()),
+        (None, PathBuf::from("b.bin"), Some(h.to_ascii_lowercase()))
+    );
+    assert!(plan_items("https://r2.example/a a.bin sha256=abc\n", None).is_err());
+    assert!(plan_items("https://r2.example/a 5 a.bin sha256=x y\n", None).is_err());
     assert_eq!(
         weights::redact("https://x/y?X-Amz-Signature=s"),
         "https://x/y"
@@ -355,6 +414,7 @@ fn errors_never_carry_a_presigned_signature() {
         src: Source::Url(format!("{}/missing.bin?X-Amz-Signature=topsecret", s.url)),
         dest: dir.join("m"),
         size: None,
+        sha256: None,
     }];
     let e = format!("{:#}", fetch(&items, &opts(1 << 20, 2)).unwrap_err());
     assert!(e.contains("404") && !e.contains("topsecret"), "{e}");
@@ -371,6 +431,7 @@ fn a_trickling_get_is_cut_and_its_rest_fetched_again() {
         src: Source::Url(format!("{}/big.bin?X-Amz-Signature=s", srv.url)),
         dest: d.join("big.bin"),
         size: None,
+        sha256: None,
     }];
     let mut o = opts(chunk as u64, 4);
     o.slow_after_s = 0.3;
@@ -387,6 +448,7 @@ fn a_trickling_get_is_cut_and_its_rest_fetched_again() {
         src: Source::Url(format!("{}/big.bin", srv.url)),
         dest: d.join("big.bin"),
         size: None,
+        sha256: None,
     }];
     let t = std::time::Instant::now();
     let s = fetch(&items, &opts(chunk as u64, 4)).unwrap();
@@ -415,4 +477,202 @@ fn a_planned_size_that_disagrees_with_the_source_is_an_error() {
     let items = plan_items(&plan, Some(&d)).unwrap();
     let e = fetch(&items, &opts(4096, 4)).unwrap_err();
     assert!(format!("{e:#}").contains("the plan says"), "{e:#}");
+}
+
+fn sha(b: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(b)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn a_matching_sha256_is_renamed_and_reported() {
+    let a = data(1_000_003, 21);
+    let s = serve(vec![("a.bin", a.clone())], Mode::Ranges);
+    let d = tmp("sha-ok");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/a.bin", s.url)),
+            d.join("a.bin"),
+            None,
+        )
+        .with_sha256(sha(&a).to_uppercase()),
+    ];
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev = events.clone();
+    let mut o = opts(100_000, 4);
+    o.on_event = Some(Arc::new(move |e| ev.lock().unwrap().push(e)));
+    let st = fetch(&items, &o).unwrap();
+    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), a);
+    assert_eq!(st.moved_bytes, a.len() as u64);
+    let ev = events.lock().unwrap().clone();
+    let ranged: u64 = ev
+        .iter()
+        .map(|e| match e {
+            Event::Range { item: 0, bytes } => *bytes,
+            _ => 0,
+        })
+        .sum();
+    assert_eq!(ranged, a.len() as u64);
+    assert_eq!(
+        &ev[ev.len() - 2..],
+        &[Event::Verifying { item: 0 }, Event::Done { item: 0 }]
+    );
+    // Complete at its size: skipped, not hashed, nothing reported.
+    events.lock().unwrap().clear();
+    let st = fetch(&items, &o).unwrap();
+    assert_eq!((st.skipped, st.moved_bytes), (1, 0));
+    assert!(events.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_sha256_mismatch_removes_the_part_and_fails_the_item() {
+    let a = data(700_001, 22);
+    let s = serve(vec![("a.bin", a.clone())], Mode::Ranges);
+    let d = tmp("sha-bad");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/a.bin", s.url)),
+            d.join("a.bin"),
+            Some(a.len() as u64),
+        )
+        .with_sha256(sha(b"something else")),
+    ];
+    let e = format!("{:#}", fetch(&items, &opts(100_000, 4)).unwrap_err());
+    assert!(e.contains("sha256") && e.contains(&sha(&a)), "{e}");
+    assert!(!d.join("a.bin").exists());
+    assert!(!d.join("a.bin.part").exists() && !d.join("a.bin.part.done").exists());
+    // A local copy is checked the same way; a malformed hash is refused up front.
+    std::fs::write(d.join("src.bin"), &a).unwrap();
+    let local = Item::new(Source::Path(d.join("src.bin")), d.join("b.bin"), None);
+    assert!(fetch(&[local.clone().with_sha256(sha(b"x"))], &opts(100_000, 2)).is_err());
+    assert!(!d.join("b.bin").exists() && !d.join("b.bin.part").exists());
+    fetch(&[local.clone().with_sha256(sha(&a))], &opts(100_000, 2)).unwrap();
+    assert_eq!(std::fs::read(d.join("b.bin")).unwrap(), a);
+    let e = fetch(&[local.with_sha256("abc")], &opts(100_000, 2)).unwrap_err();
+    assert!(format!("{e:#}").contains("64 hex"), "{e:#}");
+}
+
+#[test]
+fn a_resumed_file_is_hashed_whole() {
+    let a = data(1_000_000, 23);
+    let s = serve(vec![("a.bin", a.clone())], Mode::Ranges);
+    let d = tmp("sha-resume");
+    let chunk = 100_000usize;
+    let mut part = vec![0u8; a.len()];
+    for i in [1usize, 4] {
+        part[i * chunk..(i + 1) * chunk].copy_from_slice(&a[i * chunk..(i + 1) * chunk]);
+    }
+    std::fs::write(d.join("a.bin.part"), &part).unwrap();
+    std::fs::write(d.join("a.bin.part.done"), "1\n4\n").unwrap();
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/a.bin", s.url)),
+            d.join("a.bin"),
+            Some(a.len() as u64),
+        )
+        .with_sha256(sha(&a)),
+    ];
+    let st = fetch(&items, &opts(chunk as u64, 3)).unwrap();
+    assert_eq!(st.moved_bytes, 8 * chunk as u64, "only the missing ranges");
+    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), a);
+}
+
+const TOKEN: &str = "Bearer tok-0123456789abcdef-secret";
+
+#[test]
+fn headers_are_sent_on_every_request() {
+    let a = data(600_000, 24);
+    let s = serve_auth(vec![("a.bin", a.clone())], Mode::Ranges, Some(TOKEN));
+    let d = tmp("headers");
+    let items = vec![Item::new(
+        Source::Url(format!("{}/a.bin", s.url)),
+        d.join("a.bin"),
+        None,
+    )];
+    let mut o = opts(100_000, 3);
+    o.headers
+        .add_line(&format!("Authorization: {TOKEN}"))
+        .unwrap();
+    fetch(&items, &o).unwrap();
+    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), a);
+    let seen = s.auth_seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 7, "the size probe and six ranges");
+    assert!(seen.iter().all(|h| h.as_deref() == Some(TOKEN)), "{seen:?}");
+}
+
+#[test]
+fn errors_and_debug_never_carry_a_header_value() {
+    let a = data(300_000, 25);
+    let s = serve_auth(
+        vec![("a.bin", a)],
+        Mode::Ranges,
+        Some("Bearer the-right-one"),
+    );
+    let d = tmp("headers-redact");
+    let items = vec![Item::new(
+        Source::Url(format!("{}/a.bin", s.url)),
+        d.join("a.bin"),
+        Some(300_000),
+    )];
+    let mut o = opts(100_000, 2);
+    o.headers.add("Authorization", TOKEN).unwrap();
+    o.headers.add("X-Extra", "extra-secret-value").unwrap();
+    // The server answers 401 and echoes the header back in its body.
+    let e = format!("{:#} {:?}", fetch(&items, &o).unwrap_err(), o);
+    assert!(e.contains("401"), "{e}");
+    assert!(
+        !e.contains("tok-0123456789abcdef") && !e.contains("extra-secret-value"),
+        "{e}"
+    );
+    assert!(
+        e.contains("Authorization") && e.contains("<redacted>"),
+        "{e}"
+    );
+    let mut h = Headers::new();
+    for bad in [
+        "Bad Name: x",
+        "Range: bytes=0-1",
+        "X: a\r\nInjected: 1",
+        "no colon",
+    ] {
+        let e = format!("{:#}", h.add_line(bad).unwrap_err());
+        assert!(!e.contains("Injected") && !e.contains("bytes=0-1"), "{e}");
+    }
+}
+
+#[test]
+fn a_cancelled_fetch_stops_and_resumes_later() {
+    let chunk = 64 << 10;
+    let body = data(16 * chunk, 26);
+    let s = serve(vec![("big.bin", body.clone())], Mode::Ranges);
+    let d = tmp("cancel");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/big.bin", s.url)),
+            d.join("big.bin"),
+            Some(body.len() as u64),
+        )
+        .with_sha256(sha(&body)),
+    ];
+    // Cancel after the third recorded range.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ranges = Arc::new(AtomicUsize::new(0));
+    let mut o = opts(chunk as u64, 1);
+    o.cancel = Some(cancel.clone());
+    let (c, r) = (cancel.clone(), ranges.clone());
+    o.on_event = Some(Arc::new(move |e| {
+        if matches!(e, Event::Range { .. }) && r.fetch_add(1, Ordering::SeqCst) == 2 {
+            c.store(true, Ordering::SeqCst);
+        }
+    }));
+    let e = fetch(&items, &o).unwrap_err();
+    assert!(format!("{e:#}").contains("cancelled"), "{e:#}");
+    assert!(!d.join("big.bin").exists() && d.join("big.bin.part").exists());
+    assert_eq!(ranges.load(Ordering::SeqCst), 3);
+    let st = fetch(&items, &opts(chunk as u64, 4)).unwrap();
+    assert_eq!(st.moved_bytes, 13 * chunk as u64);
+    assert_eq!(std::fs::read(d.join("big.bin")).unwrap(), body);
 }
