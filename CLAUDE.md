@@ -4,7 +4,13 @@ State and invariants only.
 
 - One crate (`crates/weights`) and one CLI (`crates/weights-cli`, binary
   `weights`). Consumers: h3-rs and fastwan-rs (their Vast boots download
-  the static binary from the run's R2 folder). fastvideo-rs keeps its own
+  the static binary from the run's R2 folder) and longlive-studio (its
+  `studio-host` links the crate as a git dependency pinned by rev, for
+  every file not on a mounted RunPod volume: ranged GETs through the Studio
+  Worker with the host token as a header, SHA-256 from the catalog,
+  `Options::on_event` feeding its `/info` progress, `Options::cancel` on a
+  variant switch). Every repo downloads weights through this crate or
+  binary whenever no RunPod network volume is mounted. fastvideo-rs keeps its own
   `scripts/gpu/r2-fetch.py` (per-part SHA-256 against a pinned manifest,
   serving while the weights arrive), which this crate does not replace.
 - Every transfer is ranges over one shared worker pool; ranges are written
@@ -16,6 +22,18 @@ State and invariants only.
   Cuts are not retries. The rule is fastvideo-rs's `r2-fetch.py` one
   (`docs/ops/r2-weights.md` there: 0.16-0.42 → 1.2-1.6 GB/s on R2).
   `a_trickling_get_is_cut_and_its_rest_fetched_again` holds it.
+- Optional SHA-256 per item (`Item::sha256`, plan token `sha256=<64 hex>`
+  after `SOURCE [SIZE] DEST`): the file is hashed after its last range and
+  before the rename; a mismatch removes `DEST.part` and `DEST.part.done` and
+  fails the item (no retry). A destination already at its size is skipped
+  unhashed.
+- Extra request headers (`Options::headers`, CLI `-H`) go on every HTTP
+  request, probes included. Their values are secrets like presigned query
+  strings: `Headers`' `Debug` prints names only, no error or log line
+  carries a value (`errors_and_debug_never_carry_a_header_value`).
+- `Options::cancel` stops ranges at their next read, leaves finished ranges
+  recorded and renames nothing; `Options::on_event` reports recorded ranges
+  (never the bytes of a failed or cut attempt), hashing and renames.
 - Presigned GETs cannot be HEADed: sizes come from a `Range: bytes=0-0` GET
   (`Content-Range` total). A server that ignores ranges is read in one
   stream; with no `Content-Length`, to its end.

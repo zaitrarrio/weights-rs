@@ -1,19 +1,20 @@
 //! `weights`: parallel, resumable, ranged transfers of model weight trees.
 //!
 //! ```text
-//! weights get URL_OR_PATH DEST [--size N]
-//! weights plan PLAN [--root DIR]        # lines: SOURCE [SIZE] DEST ("-" reads stdin)
+//! weights get URL_OR_PATH DEST [--size N] [--sha256 HEX]
+//! weights plan PLAN [--root DIR]        # lines: SOURCE [SIZE] DEST [sha256=HEX] ("-" reads stdin)
 //! weights copy PATH... --from ROOT --to DIR
 //! ```
 //!
 //! Every file is cut into ranges shared by one pool of workers (`-j`), written
-//! in place into `DEST.part` and renamed when complete; a rerun resumes the
-//! missing ranges and skips finished files.
+//! in place into `DEST.part` and renamed when complete (after its SHA-256 is
+//! checked, when one is given); a rerun resumes the missing ranges and skips
+//! finished files. `-H 'Name: value'` adds a header to every HTTP request.
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
-use weights::{Item, Options, Source, Stats};
+use weights::{Headers, Item, Options, Source, Stats};
 
 #[derive(Parser)]
 #[command(
@@ -49,6 +50,9 @@ struct Opts {
     /// recent ranges' pace is cut and its rest fetched again (0: off).
     #[arg(long, default_value_t = 4.0, global = true)]
     slow_after: f64,
+    /// An extra HTTP request header, `Name: value` (repeatable; never logged).
+    #[arg(short = 'H', long = "header", global = true)]
+    headers: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -60,8 +64,11 @@ enum Cmd {
         /// The size, when known (otherwise probed with a one-byte range GET).
         #[arg(long)]
         size: Option<u64>,
+        /// The file's SHA-256: checked before the rename.
+        #[arg(long)]
+        sha256: Option<String>,
     },
-    /// Every line of a plan: `SOURCE [SIZE] DEST`.
+    /// Every line of a plan: `SOURCE [SIZE] DEST [sha256=HEX]`.
     Plan {
         plan: PathBuf,
         /// Directory that relative destinations are under.
@@ -81,6 +88,10 @@ enum Cmd {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let mut headers = Headers::new();
+    for h in &cli.opts.headers {
+        headers.add_line(h)?;
+    }
     let opts = Options {
         jobs: cli.opts.jobs,
         chunk: cli.opts.chunk_mb.max(1) << 20,
@@ -88,12 +99,20 @@ fn main() -> Result<()> {
         progress_s: cli.opts.progress,
         read_timeout_s: cli.opts.read_timeout,
         slow_after_s: cli.opts.slow_after,
+        headers,
+        ..Options::default()
     };
     let items: Vec<Item> = match cli.cmd {
-        Cmd::Get { src, dest, size } => vec![Item {
+        Cmd::Get {
+            src,
+            dest,
+            size,
+            sha256,
+        } => vec![Item {
             src: Source::parse(&src),
             dest,
             size,
+            sha256,
         }],
         Cmd::Plan { plan, root } => weights::read_plan(&plan, root.as_deref())?,
         Cmd::Copy { paths, from, to } => weights::tree_items(&paths, &from, &to)?,

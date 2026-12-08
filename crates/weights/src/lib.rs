@@ -17,12 +17,20 @@
 //!   stream.
 //! - Local paths (a network volume onto local disk), read with `pread`.
 //!
+//! An item may carry the file's SHA-256 ([`Item::sha256`]): the file is then
+//! hashed once all its ranges are in, before the rename, and a mismatch
+//! removes `DEST.part` and its record and fails the item. HTTP requests can
+//! carry extra headers ([`Options::headers`], e.g. `Authorization: Bearer …`),
+//! which, like presigned query strings, never appear in logs or errors.
+//!
 //! [`fetch`] runs a list of [`Item`]s; [`plan_items`] parses the plain plan
-//! format `SOURCE [SIZE] DEST` (one per line) and [`tree_items`] lists a
-//! local directory tree.
+//! format `SOURCE [SIZE] DEST [sha256=HEX]` (one per line) and [`tree_items`]
+//! lists a local directory tree.
 
 use anyhow::{Context, Result, anyhow, bail};
+use sha2::{Digest, Sha256};
 use std::collections::{HashSet, VecDeque};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::FileExt;
@@ -54,9 +62,123 @@ pub struct Item {
     pub src: Source,
     pub dest: PathBuf,
     pub size: Option<u64>,
+    /// The file's SHA-256 (64 hex digits). When given, the file is hashed
+    /// after its last range and before the rename; on a mismatch `DEST.part`
+    /// and `DEST.part.done` are removed and the item fails. A destination
+    /// already at its size is skipped without hashing.
+    pub sha256: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+impl Item {
+    pub fn new(src: Source, dest: impl Into<PathBuf>, size: Option<u64>) -> Self {
+        Self {
+            src,
+            dest: dest.into(),
+            size,
+            sha256: None,
+        }
+    }
+
+    pub fn with_sha256(mut self, hex: impl Into<String>) -> Self {
+        self.sha256 = Some(hex.into());
+        self
+    }
+}
+
+/// Whether `s` is a SHA-256 in hex (64 digits, either case).
+pub fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The SHA-256 of a file, lowercase hex.
+pub fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = File::open(path).with_context(|| format!("{}", path.display()))?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 8 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Extra request headers for HTTP(S) sources (probes included), e.g.
+/// `Authorization: Bearer …`. Values are treated as secrets: `Debug` prints
+/// only the names, and no error or log line carries a value. ureq does not
+/// forward `Authorization` across a redirect; other headers it does.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Headers(Vec<(String, String)>);
+
+impl Headers {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add `name: value`. Refuses a name that is not an HTTP token, a value
+    /// with control characters (CR / LF would split the request) and `Range`
+    /// (set per request). The error names the header, never its value.
+    pub fn add(&mut self, name: &str, value: &str) -> Result<()> {
+        let token = |c: char| c.is_ascii_alphanumeric() || "!#$%&'*+-.^_`|~".contains(c);
+        if name.is_empty() || !name.chars().all(token) {
+            bail!("header name `{name}` is not an HTTP token");
+        }
+        if name.eq_ignore_ascii_case("range") {
+            bail!("header `{name}` is set per request");
+        }
+        if value.chars().any(|c| c.is_control() && c != '\t') {
+            bail!("header `{name}`: the value has control characters");
+        }
+        self.0.push((name.to_string(), value.trim().to_string()));
+        Ok(())
+    }
+
+    /// Add a `Name: value` line.
+    pub fn add_line(&mut self, line: &str) -> Result<()> {
+        let (name, value) = line
+            .split_once(':')
+            .ok_or_else(|| anyhow!("a header is `Name: value`"))?;
+        self.add(name.trim(), value)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|(n, _)| n.as_str())
+    }
+}
+
+impl fmt::Debug for Headers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.iter().map(|(n, _)| (n, "<redacted>")))
+            .finish()
+    }
+}
+
+/// What a running [`fetch`] reports to [`Options::on_event`], from its worker
+/// threads. `item` is the index into the slice given to [`fetch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Event {
+    /// A range of `bytes` is written and recorded (the bytes of a failed or
+    /// cut attempt are not reported).
+    Range { item: usize, bytes: u64 },
+    /// Every range of `item` is in; its SHA-256 is being computed.
+    Verifying { item: usize },
+    /// `item` is complete and renamed into place by this call (items
+    /// already complete at their destination are not reported).
+    Done { item: usize },
+}
+
+/// A callback for [`Event`]s.
+pub type Observer = Arc<dyn Fn(Event) + Send + Sync>;
+
+#[derive(Clone)]
 pub struct Options {
     /// Worker threads (concurrent ranges across all files).
     pub jobs: usize,
@@ -76,6 +198,14 @@ pub struct Options {
     /// fastvideo-rs's `r2-fetch.py` measured 0.16-0.42 GB/s without such a
     /// watchdog and 1.2-1.6 GB/s with it.
     pub slow_after_s: f64,
+    /// Extra headers on every HTTP request (never logged).
+    pub headers: Headers,
+    /// Set to stop the transfer: the ranges in flight stop at their next
+    /// read and stay unrecorded, finished ranges stay recorded, no file is
+    /// renamed, and [`fetch`] fails with "cancelled".
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Called for every [`Event`].
+    pub on_event: Option<Observer>,
 }
 
 impl Default for Options {
@@ -87,6 +217,39 @@ impl Default for Options {
             progress_s: 10,
             read_timeout_s: 20,
             slow_after_s: 4.0,
+            headers: Headers::default(),
+            cancel: None,
+            on_event: None,
+        }
+    }
+}
+
+impl fmt::Debug for Options {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Options")
+            .field("jobs", &self.jobs)
+            .field("chunk", &self.chunk)
+            .field("retries", &self.retries)
+            .field("progress_s", &self.progress_s)
+            .field("read_timeout_s", &self.read_timeout_s)
+            .field("slow_after_s", &self.slow_after_s)
+            .field("headers", &self.headers)
+            .field("cancel", &self.cancel)
+            .field("on_event", &self.on_event.as_ref().map(|_| "Fn"))
+            .finish()
+    }
+}
+
+impl Options {
+    fn cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    }
+
+    fn emit(&self, e: Event) {
+        if let Some(f) = &self.on_event {
+            f(e);
         }
     }
 }
@@ -113,9 +276,10 @@ impl Stats {
     }
 }
 
-/// Parse a plan: one item per line, `SOURCE DEST` or `SOURCE SIZE DEST`;
-/// blank lines and `#` comments are ignored. A relative DEST is joined to
-/// `dest_root` when given. (`fetch_plan.py` in h3-rs prints this format.)
+/// Parse a plan: one item per line, `SOURCE DEST` or `SOURCE SIZE DEST`,
+/// optionally followed by `sha256=<64 hex>`; blank lines and `#` comments are
+/// ignored. A relative DEST is joined to `dest_root` when given.
+/// (`fetch_plan.py` in h3-rs prints this format.)
 pub fn plan_items(text: &str, dest_root: Option<&Path>) -> Result<Vec<Item>> {
     let mut items = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -123,7 +287,17 @@ pub fn plan_items(text: &str, dest_root: Option<&Path>) -> Result<Vec<Item>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let f: Vec<&str> = line.split_whitespace().collect();
+        let mut f: Vec<&str> = line.split_whitespace().collect();
+        let mut sha256 = None;
+        if let Some(h) = f.last().and_then(|t| t.strip_prefix("sha256="))
+            && f.len() > 2
+        {
+            if !is_sha256(h) {
+                bail!("plan line {}: `sha256=` takes 64 hex digits", n + 1);
+            }
+            sha256 = Some(h.to_ascii_lowercase());
+            f.pop();
+        }
         let (src, size, dest) = match f.as_slice() {
             [s, d] => (s, None, d),
             [s, z, d] => (
@@ -134,7 +308,10 @@ pub fn plan_items(text: &str, dest_root: Option<&Path>) -> Result<Vec<Item>> {
                 ),
                 d,
             ),
-            _ => bail!("plan line {}: expected `SOURCE [SIZE] DEST`", n + 1),
+            _ => bail!(
+                "plan line {}: expected `SOURCE [SIZE] DEST [sha256=HEX]`",
+                n + 1
+            ),
         };
         let dest = PathBuf::from(dest);
         let dest = match dest_root {
@@ -145,6 +322,7 @@ pub fn plan_items(text: &str, dest_root: Option<&Path>) -> Result<Vec<Item>> {
             src: Source::parse(src),
             dest,
             size,
+            sha256,
         });
     }
     Ok(items)
@@ -172,6 +350,7 @@ pub fn tree_items(paths: &[PathBuf], root: &Path, dest: &Path) -> Result<Vec<Ite
                 src: Source::Path(p.to_path_buf()),
                 dest: dest.join(rel),
                 size: Some(m.len()),
+                sha256: None,
             });
         }
         Ok(())
@@ -196,6 +375,7 @@ pub struct Http {
     proxied: ureq::Agent,
     direct: ureq::Agent,
     no_proxy: Vec<String>,
+    headers: Headers,
 }
 
 impl Http {
@@ -216,7 +396,14 @@ impl Http {
             proxied: base().try_proxy_from_env(true).build(),
             direct: base().build(),
             no_proxy,
+            headers: Headers::default(),
         }
+    }
+
+    /// Send `headers` with every request.
+    pub fn with_headers(mut self, headers: Headers) -> Self {
+        self.headers = headers;
+        self
     }
 
     fn agent(&self, url: &str) -> &ureq::Agent {
@@ -227,10 +414,14 @@ impl Http {
         }
     }
 
-    /// A GET with an optional `Range: bytes=a-b`; errors name the URL
-    /// without its query (no presigned signatures in logs).
+    /// A GET with the extra headers and an optional `Range: bytes=a-b`;
+    /// errors name the URL without its query and never a header value (no
+    /// presigned signatures or tokens in logs).
     pub fn get(&self, url: &str, range: Option<(u64, u64)>) -> Result<ureq::Response> {
         let mut req = self.agent(url).get(url);
+        for (k, v) in &self.headers.0 {
+            req = req.set(k, v);
+        }
         if let Some((a, b)) = range {
             req = req.set("Range", &format!("bytes={a}-{b}"));
         }
@@ -379,6 +570,8 @@ pub fn redact(u: &str) -> &str {
 }
 
 struct FileState {
+    /// The item's index in `fetch`'s slice.
+    index: usize,
     item: Item,
     /// `u64::MAX`: unknown, read to the end of one stream.
     size: u64,
@@ -412,7 +605,15 @@ fn part_paths(dest: &Path) -> (PathBuf, PathBuf) {
 /// its retries (finished ranges stay recorded for the next attempt).
 pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     let t0 = Instant::now();
-    let agent = Http::from_env(Duration::from_secs(opts.read_timeout_s.max(1)));
+    for it in items {
+        if let Some(h) = &it.sha256
+            && !is_sha256(h)
+        {
+            bail!("{}: the sha256 is not 64 hex digits", it.dest.display());
+        }
+    }
+    let agent = Http::from_env(Duration::from_secs(opts.read_timeout_s.max(1)))
+        .with_headers(opts.headers.clone());
     let chunk = opts.chunk.max(1);
     let mut stats = Stats {
         files: items.len(),
@@ -422,7 +623,7 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     let mut jobs: VecDeque<Job> = VecDeque::new();
     let mut todo_bytes = 0u64;
     let probes = probe_all(&agent, items, chunk, opts.jobs)?;
-    for (item, probe) in items.iter().zip(probes) {
+    for (index, (item, probe)) in items.iter().zip(probes).enumerate() {
         let (size, ranges) = match (item.size, probe) {
             (Some(s), None) => (Some(s), true),
             (Some(s), Some((Some(p), _))) if p != s => bail!(
@@ -498,6 +699,7 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
             missing += 1;
         }
         files.push(FileState {
+            index,
             item: item.clone(),
             size,
             ranges,
@@ -511,7 +713,7 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     // Files whose every range was already recorded: finish them now.
     for f in &files {
         if f.remaining.load(Ordering::SeqCst) == 0 {
-            finish(f)?;
+            finish(f, opts)?;
         }
     }
     let files = Arc::new(files);
@@ -541,18 +743,19 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     });
     let workers: Vec<_> = (0..opts.jobs.max(1))
         .map(|_| {
-            let (files, queue, moved, failed, agent, pace) = (
+            let (files, queue, moved, failed, agent, pace, opts) = (
                 files.clone(),
                 queue.clone(),
                 moved.clone(),
                 failed.clone(),
                 agent.clone(),
                 pace.clone(),
+                opts.clone(),
             );
             let retries = opts.retries.max(1);
             std::thread::spawn(move || {
                 loop {
-                    if failed.lock().unwrap().is_some() {
+                    if failed.lock().unwrap().is_some() || opts.cancelled() {
                         return;
                     }
                     let Some(job) = queue.lock().unwrap().pop_front() else {
@@ -562,8 +765,9 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
                     let mut attempt = 0;
                     let r = loop {
                         attempt += 1;
-                        match transfer(&agent, f, &job, &moved, &pace) {
-                            Ok(()) => break Ok(()),
+                        match transfer(&agent, f, &job, &moved, &pace, &opts) {
+                            Ok(n) => break Ok(n),
+                            Err(_) if opts.cancelled() => return,
                             Err(e) if attempt < retries => {
                                 eprintln!(
                                     "weights: {} range {} attempt {attempt}: {e:#}",
@@ -575,10 +779,15 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
                             Err(e) => break Err(e),
                         }
                     };
-                    let r = r.and_then(|()| {
+                    let r = r.and_then(|n| {
                         writeln!(f.done_log.lock().unwrap(), "{}", job.index)?;
-                        if f.remaining.fetch_sub(1, Ordering::SeqCst) == 1 {
-                            finish(f)?;
+                        opts.emit(Event::Range {
+                            item: f.index,
+                            bytes: n,
+                        });
+                        // A cancelled run leaves a fully recorded file to the next one.
+                        if f.remaining.fetch_sub(1, Ordering::SeqCst) == 1 && !opts.cancelled() {
+                            finish(f, &opts)?;
                         }
                         Ok(())
                     });
@@ -602,6 +811,9 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     }
     if let Some(e) = failed.lock().unwrap().take() {
         bail!("transfer failed: {e}");
+    }
+    if opts.cancelled() {
+        bail!("transfer cancelled");
     }
     stats.moved_bytes = moved.load(Ordering::SeqCst);
     stats.slow_restarts = pace.cuts.load(Ordering::SeqCst);
@@ -673,7 +885,16 @@ enum Outcome {
 
 /// One range of one file, written at its offset; on a short read the error
 /// leaves the range unrecorded, so a retry or a later run fetches it again.
-fn transfer(agent: &Http, f: &FileState, job: &Job, moved: &AtomicU64, pace: &Pace) -> Result<()> {
+/// Returns the bytes written (the range's length, or for an unsized stream
+/// what the server sent).
+fn transfer(
+    agent: &Http,
+    f: &FileState,
+    job: &Job,
+    moved: &AtomicU64,
+    pace: &Pace,
+    opts: &Options,
+) -> Result<u64> {
     let mut written = 0u64;
     let mut buf = vec![0u8; 1 << 20];
     // Reads until the range is complete; `check(bytes this call, seconds)`
@@ -685,6 +906,9 @@ fn transfer(agent: &Http, f: &FileState, job: &Job, moved: &AtomicU64, pace: &Pa
         let (t, from) = (Instant::now(), *written);
         let mut last_check = 0.0f64;
         while *written < job.len {
+            if opts.cancelled() {
+                bail!("cancelled");
+            }
             let want = (job.len - *written).min(buf.len() as u64) as usize;
             let n = r.read(&mut buf[..want])?;
             if n == 0 {
@@ -774,7 +998,7 @@ fn transfer(agent: &Http, f: &FileState, job: &Job, moved: &AtomicU64, pace: &Pa
         // Count only what lands in a recorded range.
         moved.fetch_sub(written, Ordering::Relaxed);
     }
-    r
+    r.map(|()| written)
 }
 
 struct ReadAt<'a> {
@@ -790,10 +1014,26 @@ impl Read for ReadAt<'_> {
     }
 }
 
-fn finish(f: &FileState) -> Result<()> {
+/// Every range is in: check the SHA-256 when the item has one, then rename.
+/// A mismatch removes the part file and its record (the next run starts the
+/// file over) and fails the item.
+fn finish(f: &FileState, opts: &Options) -> Result<()> {
     f.file.sync_all()?;
+    if let Some(want) = &f.item.sha256 {
+        opts.emit(Event::Verifying { item: f.index });
+        let got = sha256_file(&f.part)?;
+        if !got.eq_ignore_ascii_case(want) {
+            let _ = std::fs::remove_file(&f.part);
+            let _ = std::fs::remove_file(&f.done_path);
+            bail!(
+                "sha256 {got}, expected {}; the download was removed",
+                want.to_ascii_lowercase()
+            );
+        }
+    }
     std::fs::rename(&f.part, &f.item.dest).with_context(|| format!("{}", f.item.dest.display()))?;
     let _ = std::fs::remove_file(&f.done_path);
+    opts.emit(Event::Done { item: f.index });
     Ok(())
 }
 
