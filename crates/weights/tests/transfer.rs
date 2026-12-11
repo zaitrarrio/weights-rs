@@ -676,3 +676,135 @@ fn a_cancelled_fetch_stops_and_resumes_later() {
     assert_eq!(st.moved_bytes, 13 * chunk as u64);
     assert_eq!(std::fs::read(d.join("big.bin")).unwrap(), body);
 }
+
+#[test]
+fn local_state_and_space_check() {
+    use weights::{Local, check_space, local_state, part_paths};
+    let dir = std::env::temp_dir().join(format!("weights-local-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let item =
+        |name: &str, size| Item::new(Source::parse("https://x/y"), dir.join(name), Some(size));
+    std::fs::write(dir.join("whole"), vec![0u8; 10]).unwrap();
+    assert_eq!(local_state(&item("whole", 10), 4), Local::Present);
+    assert_eq!(
+        local_state(&item("whole", 12), 4),
+        Local::WrongSize { bytes: 10 }
+    );
+    assert_eq!(local_state(&item("none", 10), 4), Local::Missing);
+    // Ranges 0 and 2 of a 10-byte file in 4-byte ranges: 4 + 2 bytes.
+    let (part, done) = part_paths(&dir.join("half"));
+    std::fs::write(&part, vec![0u8; 10]).unwrap();
+    std::fs::write(&done, "0\n2\n9\n").unwrap();
+    assert_eq!(
+        local_state(&item("half", 10), 4),
+        Local::Partial { bytes: 6 }
+    );
+    // A .part of the wrong size records nothing.
+    assert_eq!(local_state(&item("half", 11), 4), Local::Missing);
+    check_space(&[item("whole", 10), item("half", 10)], 4, 0).unwrap();
+    let err = check_space(&[item("huge", u64::MAX / 2)], 4, 0).unwrap_err();
+    assert!(err.to_string().contains("GB free"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn trees_fetch_through_a_plan_then_status_and_verify_offline() {
+    use sha2::{Digest, Sha256};
+    use weights::trees::{Table, run};
+    let (a, b) = (data(1_500_007, 7), data(9_001, 8));
+    let hex = |d: &[u8]| -> String {
+        Sha256::digest(d)
+            .iter()
+            .map(|x| format!("{x:02x}"))
+            .collect()
+    };
+    let sums = format!("{}  a.bin\n{}  sub/b.bin\n", hex(&a), hex(&b));
+    let s = serve(
+        vec![
+            ("a.bin", a.clone()),
+            ("b.bin", b.clone()),
+            ("sums", sums.into_bytes()),
+            ("x.txt", b"no".to_vec()),
+        ],
+        Mode::Ranges,
+    );
+    let dir = tmp("trees");
+    let plan = dir.join("plan.json");
+    let u = |f: &str| format!("{}/{f}?X-Amz-Signature=secret", s.url);
+    std::fs::write(
+        &plan,
+        serde_json::json!({
+            "weights/t/r1/a.bin": u("a.bin"),
+            "weights/t/r1/sub/b.bin": u("b.bin"),
+            "weights/t/r1/sha256.txt": u("sums"),
+            "weights/t/r1/README.md": u("x.txt"),
+            "weights/other/r9/z.bin": u("x.txt"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let table = Table::parse("tree t o/t - r1 *.bin\nvariant v t\n").unwrap();
+    let w = dir.join("w");
+    let args = |v: &[&str]| -> Vec<String> {
+        v.iter()
+            .map(|s| s.to_string())
+            .chain(["--dir".to_string(), w.display().to_string()])
+            .collect()
+    };
+    let p = plan.display().to_string();
+    assert_eq!(
+        run(
+            "eng",
+            &args(&["fetch", "--variant", "v", "--plan", &p, "--progress", "0"]),
+            &table
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(std::fs::read(w.join("t/a.bin")).unwrap(), a);
+    assert_eq!(std::fs::read(w.join("t/sub/b.bin")).unwrap(), b);
+    assert!(
+        !w.join("t/README.md").exists(),
+        "the tree's globs take *.bin only"
+    );
+    let rec = std::fs::read_to_string(w.join("t/.weights.tsv")).unwrap();
+    assert!(
+        rec.contains("# origin r2 revision r1") && rec.contains(&hex(&a)),
+        "{rec}"
+    );
+    assert!(!rec.contains("secret"), "no presigned URL in the record");
+    // offline: no plan, no network
+    assert_eq!(run("eng", &args(&["status"]), &table).unwrap(), 0);
+    assert_eq!(
+        run("eng", &args(&["verify", "--tree", "t"]), &table).unwrap(),
+        0
+    );
+    // a flipped byte fails verify; a removed file fails status
+    let mut bad = a.clone();
+    bad[100] ^= 1;
+    std::fs::write(w.join("t/a.bin"), &bad).unwrap();
+    assert_eq!(run("eng", &args(&["verify"]), &table).unwrap(), 1);
+    std::fs::remove_file(w.join("t/sub/b.bin")).unwrap();
+    assert_eq!(
+        run("eng", &args(&["status", "-v", "v"]), &table).unwrap(),
+        1
+    );
+    // a rerun fetches what is missing; a tree the Hub cannot serve says so
+    std::fs::write(w.join("t/a.bin"), &a).unwrap();
+    assert_eq!(
+        run(
+            "eng",
+            &args(&["fetch", "-v", "v", "--plan", &p, "--progress", "0"]),
+            &table
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(std::fs::read(w.join("t/sub/b.bin")).unwrap(), b);
+    let t2 = Table::parse("tree r - - -\n").unwrap();
+    let e = run("eng", &args(&["fetch", "--tree", "r"]), &t2)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("nothing to fetch"), "{e}");
+}

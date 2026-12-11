@@ -15,6 +15,32 @@ A file given with its SHA-256 is hashed once all its ranges are in, before the
 rename; on a mismatch the part file and its record are removed and the file
 fails (the next run starts it over).
 
+## An engine's `weights` command
+
+`weights::trees` is the `weights` subcommand of h3-rs, ltx-rs and
+longlive-rs (`h3 weights`, `ltx weights`, `longlive weights`). Each engine
+embeds a table of its trees (Hugging Face repo and pinned revision, R2
+revision folder, the files it reads) and of the trees each variant needs, and
+passes its arguments to `trees::run`:
+
+```text
+ENGINE weights [status] [--variant V]… [--tree TREE[:SUB,…]]… [--dir DIR] [--online]
+ENGINE weights fetch    [--variant V]… [--tree …]… [--dir DIR] [--plan FILE|URL] [-j N] [--dry-run]
+ENGINE weights verify   [--variant V]… [--tree …]… [--dir DIR]
+ENGINE weights list
+```
+
+A tree lands at `DIR/<tree>/` (`--dir`, else `$WEIGHTS_DIR`, else
+`weights`), the layout of the RunPod volume and the boxes' `/w`. `fetch`
+takes the Hub at the pinned revision (`HF_TOKEN` as a header for gated
+repos), or R2 with `--plan`: a JSON object of `fv-weights` keys
+(`weights/<tree>/<rev>/<path>`) to presigned GET URLs, the only way to trees
+that live in R2 alone (converted checkpoints, tables); a tree's
+`sha256.txt` / `SHA256SUMS` in the plan gives the hashes. Every fetched tree
+gets `DIR/<tree>/.weights.tsv` (origin, revision, each file's size and
+SHA-256 when known), so `status` and `verify` work offline; `status --online`
+lists the source instead. The disk check runs before any byte moves.
+
 ## CLI
 
 ```bash
