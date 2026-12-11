@@ -543,12 +543,12 @@ pub fn run(prog: &str, args: &[String], table: &Table) -> Result<i32> {
                 );
                 return Ok(0);
             }
-            let origin = if a.online {
-                Some(origin(&a, &http_for(&a)?)?)
+            let src = if a.online {
+                Some(Sources::new(&a)?)
             } else {
                 None
             };
-            let (text, missing) = status(table, &wants, &dir, origin.as_ref(), &http_for(&a)?)?;
+            let (text, missing) = status(table, &wants, &dir, src.as_ref())?;
             print!("{text}");
             Ok(i32::from(missing))
         }
@@ -558,9 +558,7 @@ pub fn run(prog: &str, args: &[String], table: &Table) -> Result<i32> {
                     "{prog} weights fetch: name what to fetch with --variant or --tree ({prog} weights list)"
                 );
             }
-            let http = http_for(&a)?;
-            let origin = origin(&a, &http)?;
-            fetch_trees(table, &wants, &dir, &origin, &http, &a)?;
+            fetch_trees(table, &wants, &dir, &Sources::new(&a)?, &a)?;
             Ok(0)
         }
         "verify" => {
@@ -577,25 +575,47 @@ pub fn run(prog: &str, args: &[String], table: &Table) -> Result<i32> {
     }
 }
 
-fn http_for(a: &Args) -> Result<Http> {
-    let http = Http::from_env(Duration::from_secs(20));
-    // the Hub token travels as a header; a presigned URL is its own
-    // authorization and S3 refuses a second one
-    Ok(if a.plan.is_none() {
-        http.with_headers(hf::token_headers()?)
-    } else {
-        http
-    })
+/// Where each tree comes from: R2 when the plan has it, else the Hub.
+pub struct Sources {
+    plan: Option<Origin>,
+    /// Carries the Hub token (`HF_TOKEN`).
+    hub: Http,
+    /// No extra headers: a presigned URL is its own authorization and S3
+    /// refuses a second one.
+    plain: Http,
 }
 
-fn origin(a: &Args, http: &Http) -> Result<Origin> {
-    Ok(match &a.plan {
-        Some(p) => Origin::Plan(read_plan_map(p, &Http::from_env(Duration::from_secs(20)))?),
-        None => {
-            let _ = http;
-            Origin::Hub
+impl Sources {
+    fn new(a: &Args) -> Result<Sources> {
+        let plain = Http::from_env(Duration::from_secs(20));
+        let plan = match &a.plan {
+            Some(p) => Some(Origin::Plan(read_plan_map(p, &plain)?)),
+            None => None,
+        };
+        Ok(Sources {
+            plan,
+            hub: plain.clone().with_headers(hf::token_headers()?),
+            plain,
+        })
+    }
+
+    /// `(origin, client, "r2" | "hub")` for `tree`, or why it is skipped.
+    fn pick(&self, tree: &Tree) -> std::result::Result<(&Origin, &Http, &'static str), String> {
+        if let Some(o @ Origin::Plan(plan)) = &self.plan {
+            let base = format!("weights/{}/", tree.name);
+            if plan.keys().any(|k| k.starts_with(&base)) {
+                return Ok((o, &self.plain, "r2"));
+            }
         }
-    })
+        if tree.hub.is_some() {
+            return Ok((&Origin::Hub, &self.hub, "hub"));
+        }
+        Err(if self.plan.is_some() {
+            "R2 only, and not in the plan".to_string()
+        } else {
+            "R2 only: fetch it with --plan (a presigned plan of its R2 keys)".to_string()
+        })
+    }
 }
 
 /// The trees under `dir` that have a record, in table order.
@@ -665,8 +685,7 @@ pub fn status(
     table: &Table,
     wants: &[Want],
     dir: &Path,
-    origin: Option<&Origin>,
-    http: &Http,
+    sources: Option<&Sources>,
 ) -> Result<(String, bool)> {
     let chunk = Options::default().chunk;
     let mut s = String::new();
@@ -679,14 +698,16 @@ pub fn status(
         } else {
             format!("{} ({})", w.tree, w.only.join(","))
         };
-        let (items, from) = match origin {
-            Some(o) => {
-                let (rev, items) = resolve(table, w, o, dir, http)?;
-                let src = if matches!(o, Origin::Hub) {
-                    "hub"
-                } else {
-                    "r2"
+        let (items, from) = match sources {
+            Some(srcs) => {
+                let (o, http, src) = match srcs.pick(tree) {
+                    Ok(p) => p,
+                    Err(why) => {
+                        let _ = writeln!(s, "{label}: skipped ({why})");
+                        continue;
+                    }
                 };
+                let (rev, items) = resolve(table, w, o, dir, http)?;
                 (
                     items,
                     format!("listed from {src} @ {}", &rev[..rev.len().min(12)]),
@@ -780,102 +801,105 @@ pub fn status(
     Ok((s, missing_any))
 }
 
-/// Fetch every wanted tree, then record it.
+/// Fetch every wanted tree (R2 trees through the plan, the rest from the
+/// Hub), then record each.
 fn fetch_trees(
     table: &Table,
     wants: &[Want],
     dir: &Path,
-    origin: &Origin,
-    http: &Http,
+    sources: &Sources,
     a: &Args,
 ) -> Result<()> {
-    let src = if matches!(origin, Origin::Hub) {
-        "hub"
-    } else {
-        "r2"
-    };
-    let mut all: Vec<Item> = Vec::new();
-    let mut per: Vec<(String, String, std::ops::Range<usize>)> = Vec::new();
+    // per source: the items and, per tree, (tree, revision, range of items)
+    type Group = (Vec<Item>, Vec<(String, String, std::ops::Range<usize>)>);
+    let mut groups: BTreeMap<&'static str, (Group, &Http)> = BTreeMap::new();
     for w in wants {
-        let (rev, items) = resolve(table, w, origin, dir, http)?;
+        let tree = table
+            .tree(&w.tree)
+            .ok_or_else(|| anyhow!("unknown tree {}", w.tree))?;
+        let (o, http, src) = match sources.pick(tree) {
+            Ok(p) => p,
+            Err(why) => {
+                eprintln!("{}: skipped ({why})", w.tree);
+                continue;
+            }
+        };
+        let (rev, items) = resolve(table, w, o, dir, http)?;
         if items.is_empty() {
             bail!("{}: no file of the {src} tree matches", w.tree);
         }
+        let ((all, per), _) = groups.entry(src).or_insert(((vec![], vec![]), http));
         let n = all.len();
         all.extend(items);
         per.push((w.tree.clone(), rev, n..all.len()));
     }
-    let known: u64 = all.iter().filter_map(|i| i.size).sum();
-    eprintln!(
-        "{} files from {src}{} into {}",
-        all.len(),
-        if all.iter().all(|i| i.size.is_some()) {
-            format!(", {}", gb(known))
-        } else {
-            String::new()
-        },
-        dir.display()
-    );
-    let mut opts = Options {
-        headers: http.headers().clone(),
-        ..Options::default()
-    };
-    if let Some(j) = a.jobs {
-        opts.jobs = j.max(1);
+    if groups.is_empty() {
+        bail!("nothing to fetch");
     }
-    if let Some(p) = a.progress {
-        opts.progress_s = p;
-    }
-    if a.dry_run {
-        if all.iter().all(|i| i.size.is_some()) {
-            check_space(&all, opts.chunk, 0)?;
+    for (src, ((all, per), http)) in groups {
+        let known: u64 = all.iter().filter_map(|i| i.size).sum();
+        eprintln!(
+            "{} files from {src}{} into {}",
+            all.len(),
+            if all.iter().all(|i| i.size.is_some()) {
+                format!(", {}", gb(known))
+            } else {
+                String::new()
+            },
+            dir.display()
+        );
+        let mut opts = Options {
+            headers: http.headers().clone(),
+            ..Options::default()
+        };
+        if let Some(j) = a.jobs {
+            opts.jobs = j.max(1);
         }
-        let chunk = opts.chunk;
-        for it in &all {
-            let st = local_state(it, chunk);
-            let tag = match st {
-                Local::Present => "present",
-                Local::Partial { .. } => "partial",
-                Local::WrongSize { .. } => "size",
-                Local::Missing => "missing",
-            };
-            println!(
-                "{tag:<8} {} {}",
-                it.size.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
-                it.dest.display()
-            );
+        if let Some(p) = a.progress {
+            opts.progress_s = p;
         }
-        return Ok(());
-    }
-    let stats = fetch(&all, &opts)?;
-    eprintln!(
-        "{} files ({} already there), moved {} in {:.0} s ({:.2} GB/s)",
-        stats.files,
-        stats.skipped,
-        gb(stats.moved_bytes),
-        stats.seconds,
-        stats.rate_gbps()
-    );
-    for (tree, rev, r) in per {
-        let tree_dir = dir.join(&tree);
-        let files: Vec<Recorded> = all[r]
-            .iter()
-            .map(|it| {
-                let size = std::fs::metadata(&it.dest).map(|m| m.len()).unwrap_or(0);
-                let path = it
-                    .dest
-                    .strip_prefix(&tree_dir)
-                    .unwrap_or(&it.dest)
-                    .to_string_lossy()
-                    .into_owned();
-                Recorded {
-                    path,
-                    size,
+        if a.dry_run {
+            if all.iter().all(|i| i.size.is_some()) {
+                check_space(&all, opts.chunk, 0)?;
+            }
+            for it in &all {
+                let tag = match local_state(it, opts.chunk) {
+                    Local::Present => "present",
+                    Local::Partial { .. } => "partial",
+                    Local::WrongSize { .. } => "size",
+                    Local::Missing => "missing",
+                };
+                let size = it.size.map(|s| s.to_string()).unwrap_or_else(|| "?".into());
+                println!("{tag:<8} {size} {}", it.dest.display());
+            }
+            continue;
+        }
+        let stats = fetch(&all, &opts)?;
+        eprintln!(
+            "{} files ({} already there), moved {} in {:.0} s ({:.2} GB/s)",
+            stats.files,
+            stats.skipped,
+            gb(stats.moved_bytes),
+            stats.seconds,
+            stats.rate_gbps()
+        );
+        for (tree, rev, r) in per {
+            let tree_dir = dir.join(&tree);
+            let files: Vec<Recorded> = all[r]
+                .iter()
+                .map(|it| Recorded {
+                    path: it
+                        .dest
+                        .strip_prefix(&tree_dir)
+                        .unwrap_or(&it.dest)
+                        .to_string_lossy()
+                        .into_owned(),
+                    size: std::fs::metadata(&it.dest).map(|m| m.len()).unwrap_or(0),
                     sha256: it.sha256.clone(),
-                }
-            })
-            .collect();
-        Record::write(&tree_dir, src, &rev, &files)?;
+                })
+                .collect();
+            Record::write(&tree_dir, src, &rev, &files)?;
+        }
     }
     Ok(())
 }

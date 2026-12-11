@@ -806,5 +806,5 @@ fn trees_fetch_through_a_plan_then_status_and_verify_offline() {
     let e = run("eng", &args(&["fetch", "--tree", "r"]), &t2)
         .unwrap_err()
         .to_string();
-    assert!(e.contains("R2 only"), "{e}");
+    assert!(e.contains("nothing to fetch"), "{e}");
 }
