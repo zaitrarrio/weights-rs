@@ -676,3 +676,34 @@ fn a_cancelled_fetch_stops_and_resumes_later() {
     assert_eq!(st.moved_bytes, 13 * chunk as u64);
     assert_eq!(std::fs::read(d.join("big.bin")).unwrap(), body);
 }
+
+#[test]
+fn local_state_and_space_check() {
+    use weights::{Local, check_space, local_state, part_paths};
+    let dir = std::env::temp_dir().join(format!("weights-local-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let item =
+        |name: &str, size| Item::new(Source::parse("https://x/y"), dir.join(name), Some(size));
+    std::fs::write(dir.join("whole"), vec![0u8; 10]).unwrap();
+    assert_eq!(local_state(&item("whole", 10), 4), Local::Present);
+    assert_eq!(
+        local_state(&item("whole", 12), 4),
+        Local::WrongSize { bytes: 10 }
+    );
+    assert_eq!(local_state(&item("none", 10), 4), Local::Missing);
+    // Ranges 0 and 2 of a 10-byte file in 4-byte ranges: 4 + 2 bytes.
+    let (part, done) = part_paths(&dir.join("half"));
+    std::fs::write(&part, vec![0u8; 10]).unwrap();
+    std::fs::write(&done, "0\n2\n9\n").unwrap();
+    assert_eq!(
+        local_state(&item("half", 10), 4),
+        Local::Partial { bytes: 6 }
+    );
+    // A .part of the wrong size records nothing.
+    assert_eq!(local_state(&item("half", 11), 4), Local::Missing);
+    check_space(&[item("whole", 10), item("half", 10)], 4, 0).unwrap();
+    let err = check_space(&[item("huge", u64::MAX / 2)], 4, 0).unwrap_err();
+    assert!(err.to_string().contains("GB free"), "{err}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

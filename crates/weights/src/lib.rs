@@ -25,7 +25,9 @@
 //!
 //! [`fetch`] runs a list of [`Item`]s; [`plan_items`] parses the plain plan
 //! format `SOURCE [SIZE] DEST [sha256=HEX]` (one per line) and [`tree_items`]
-//! lists a local directory tree.
+//! lists a local directory tree; [`hf::items`] lists a Hugging Face repo.
+//! [`local_state`] and [`check_space`] report what a fetch would do without
+//! touching the network.
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
@@ -38,6 +40,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+pub mod hf;
 
 /// Where an item's bytes come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,6 +210,9 @@ pub struct Options {
     pub cancel: Option<Arc<AtomicBool>>,
     /// Called for every [`Event`].
     pub on_event: Option<Observer>,
+    /// Refuse to start when a filesystem lacks the room for the bytes still
+    /// missing ([`check_space`]), instead of failing with ENOSPC midway.
+    pub space_check: bool,
 }
 
 impl Default for Options {
@@ -220,6 +227,7 @@ impl Default for Options {
             headers: Headers::default(),
             cancel: None,
             on_event: None,
+            space_check: true,
         }
     }
 }
@@ -236,6 +244,7 @@ impl fmt::Debug for Options {
             .field("headers", &self.headers)
             .field("cancel", &self.cancel)
             .field("on_event", &self.on_event.as_ref().map(|_| "Fn"))
+            .field("space_check", &self.space_check)
             .finish()
     }
 }
@@ -590,7 +599,8 @@ struct Job {
     len: u64,
 }
 
-fn part_paths(dest: &Path) -> (PathBuf, PathBuf) {
+/// `DEST.part` and `DEST.part.done`.
+pub fn part_paths(dest: &Path) -> (PathBuf, PathBuf) {
     let name = dest
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -623,8 +633,9 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     let mut jobs: VecDeque<Job> = VecDeque::new();
     let mut todo_bytes = 0u64;
     let probes = probe_all(&agent, items, chunk, opts.jobs)?;
-    for (index, (item, probe)) in items.iter().zip(probes).enumerate() {
-        let (size, ranges) = match (item.size, probe) {
+    let mut sized = Vec::with_capacity(items.len());
+    for (item, probe) in items.iter().zip(probes) {
+        sized.push(match (item.size, probe) {
             (Some(s), None) => (Some(s), true),
             (Some(s), Some((Some(p), _))) if p != s => bail!(
                 "{}: the plan says {s} bytes, the source has {p}",
@@ -633,7 +644,20 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
             (Some(s), Some((_, r))) => (Some(s), r),
             (None, Some(p)) => p,
             (None, None) => unreachable!("probe_all probes every item without a size"),
-        };
+        });
+    }
+    if opts.space_check {
+        let known: Vec<Item> = items
+            .iter()
+            .zip(&sized)
+            .map(|(it, (s, _))| Item {
+                size: *s,
+                ..it.clone()
+            })
+            .collect();
+        check_space(&known, chunk, 0)?;
+    }
+    for (index, (item, (size, ranges))) in items.iter().zip(sized).enumerate() {
         stats.total_bytes += size.unwrap_or(0);
         let size = size.unwrap_or(u64::MAX);
         if size != u64::MAX
@@ -652,16 +676,10 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
             1
         };
         // Ranges recorded by an earlier attempt, if its .part is still the right size.
-        let done: HashSet<u64> = match (
-            std::fs::metadata(&part),
-            std::fs::read_to_string(&done_path),
-        ) {
-            (Ok(m), Ok(t)) if m.len() == size && ranges => t
-                .lines()
-                .filter_map(|l| l.trim().parse().ok())
-                .filter(|i| *i < n_chunks)
-                .collect(),
-            _ => HashSet::new(),
+        let done = if ranges {
+            recorded_ranges(&item.dest, size, chunk)
+        } else {
+            HashSet::new()
         };
         let file = OpenOptions::new()
             .create(true)
@@ -1034,6 +1052,149 @@ fn finish(f: &FileState, opts: &Options) -> Result<()> {
     std::fs::rename(&f.part, &f.item.dest).with_context(|| format!("{}", f.item.dest.display()))?;
     let _ = std::fs::remove_file(&f.done_path);
     opts.emit(Event::Done { item: f.index });
+    Ok(())
+}
+
+/// The range indexes an earlier [`fetch`] recorded for `dest` (a file of
+/// `size` bytes cut into `chunk`-byte ranges), if its `.part` is still that
+/// size; otherwise none.
+pub fn recorded_ranges(dest: &Path, size: u64, chunk: u64) -> HashSet<u64> {
+    let (part, done_path) = part_paths(dest);
+    let n_chunks = size.div_ceil(chunk.max(1)).max(1);
+    match (
+        std::fs::metadata(&part),
+        std::fs::read_to_string(&done_path),
+    ) {
+        (Ok(m), Ok(t)) if m.len() == size => t
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .filter(|i| *i < n_chunks)
+            .collect(),
+        _ => HashSet::new(),
+    }
+}
+
+/// What is at an item's destination.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Local {
+    /// The destination exists at the item's size (or, size unknown, exists).
+    Present,
+    /// A `.part` with `bytes` recorded: a [`fetch`] resumes it.
+    Partial {
+        bytes: u64,
+    },
+    /// The destination exists at another size; a [`fetch`] fetches it again.
+    WrongSize {
+        bytes: u64,
+    },
+    Missing,
+}
+
+impl Local {
+    /// Bytes already in place towards the item.
+    pub fn have(&self) -> u64 {
+        match *self {
+            Local::Partial { bytes } => bytes,
+            _ => 0,
+        }
+    }
+}
+
+/// The state of `item` at its destination, for `chunk`-byte ranges, without
+/// touching the network.
+pub fn local_state(item: &Item, chunk: u64) -> Local {
+    let chunk = chunk.max(1);
+    match (std::fs::metadata(&item.dest), item.size) {
+        (Ok(m), Some(s)) if m.is_file() && m.len() == s => return Local::Present,
+        (Ok(m), None) if m.is_file() => return Local::Present,
+        (Ok(m), Some(_)) if m.is_file() => return Local::WrongSize { bytes: m.len() },
+        _ => {}
+    }
+    let Some(size) = item.size else {
+        return Local::Missing;
+    };
+    let done = recorded_ranges(&item.dest, size, chunk);
+    if done.is_empty() {
+        return Local::Missing;
+    }
+    let bytes = done
+        .iter()
+        .map(|i| chunk.min(size - (i * chunk).min(size)))
+        .sum();
+    Local::Partial { bytes }
+}
+
+/// Free bytes for an unprivileged user on the filesystem holding `path` (or
+/// its nearest existing ancestor).
+pub fn free_space(path: &Path) -> Result<u64> {
+    let dir = existing_ancestor(path);
+    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes())?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: a NUL-terminated path and a zeroed out-struct.
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        bail!(
+            "statvfs {}: {}",
+            dir.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(st.f_bavail as u64 * st.f_frsize as u64)
+}
+
+fn existing_ancestor(path: &Path) -> PathBuf {
+    let mut p = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    while std::fs::metadata(&p).is_err() {
+        if !p.pop() {
+            return PathBuf::from("/");
+        }
+    }
+    p
+}
+
+/// The bytes `items` still need at their destinations (sizes unknown count
+/// as 0), per filesystem: `(a directory on it, needed, free)`.
+pub fn space_needed(items: &[Item], chunk: u64) -> Result<Vec<(PathBuf, u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out: Vec<(u64, PathBuf, u64, u64)> = Vec::new();
+    for it in items {
+        let Some(size) = it.size else { continue };
+        let need = match local_state(it, chunk) {
+            Local::Present => 0,
+            l => size - l.have().min(size),
+        };
+        let dir = existing_ancestor(it.dest.parent().unwrap_or(Path::new(".")));
+        let dev = std::fs::metadata(&dir)?.dev();
+        match out.iter_mut().find(|e| e.0 == dev) {
+            Some(e) => e.2 += need,
+            None => {
+                let free = free_space(&dir)?;
+                out.push((dev, dir, need, free));
+            }
+        }
+    }
+    Ok(out.into_iter().map(|(_, d, n, f)| (d, n, f)).collect())
+}
+
+/// Fail when a filesystem has less than the missing bytes of `items` plus
+/// `margin` free. (A `.part` is a sparse file: its unrecorded ranges take no
+/// room yet, so a resumed fetch needs only what is missing.)
+pub fn check_space(items: &[Item], chunk: u64, margin: u64) -> Result<()> {
+    for (dir, need, free) in space_needed(items, chunk)? {
+        if need > 0 && need.saturating_add(margin) > free {
+            bail!(
+                "{}: {:.2} GB still to fetch, {:.2} GB free",
+                dir.display(),
+                need as f64 / 1e9,
+                free as f64 / 1e9
+            );
+        }
+    }
     Ok(())
 }
 
