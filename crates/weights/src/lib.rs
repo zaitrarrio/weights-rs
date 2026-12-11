@@ -42,6 +42,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod hf;
+pub mod trees;
 
 /// Where an item's bytes come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,6 +414,11 @@ impl Http {
     pub fn with_headers(mut self, headers: Headers) -> Self {
         self.headers = headers;
         self
+    }
+
+    /// The extra headers this client sends.
+    pub fn headers(&self) -> &Headers {
+        &self.headers
     }
 
     fn agent(&self, url: &str) -> &ureq::Agent {

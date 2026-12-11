@@ -27,6 +27,11 @@ State and invariants only.
   before the rename; a mismatch removes `DEST.part` and `DEST.part.done` and
   fails the item (no retry). A destination already at its size is skipped
   unhashed.
+- `trees` is the engines' `weights` command (`trees::run`, a table per
+  engine: `tree NAME HUB REV R2REV GLOBS…`, `note`, `variant NAME TREE[:SUB]…`).
+  Trees land at `DIR/<tree>/` with a `.weights.tsv` record; R2 comes only
+  through a presigned plan (key → URL JSON), never keys on a box; the plan's
+  URLs are never printed or recorded.
 - Extra request headers (`Options::headers`, CLI `-H`) go on every HTTP
   request, probes included. Their values are secrets like presigned query
   strings: `Headers`' `Debug` prints names only, no error or log line
