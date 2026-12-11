@@ -859,8 +859,10 @@ fn fetch_trees(
             opts.progress_s = p;
         }
         if a.dry_run {
-            if all.iter().all(|i| i.size.is_some()) {
-                check_space(&all, opts.chunk, 0)?;
+            if all.iter().all(|i| i.size.is_some())
+                && let Err(e) = check_space(&all, opts.chunk, 0)
+            {
+                println!("no room: {e}");
             }
             for it in &all {
                 let tag = match local_state(it, opts.chunk) {
