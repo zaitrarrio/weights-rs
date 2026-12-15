@@ -27,6 +27,10 @@ enum Mode {
     Flaky,
     /// Ignores `Range` and always sends the whole body with 200.
     NoRanges,
+    /// As `NoRanges`, but the second request (the first GET after the size
+    /// probe) gets half the body, then the connection closes.
+    /// No ranges, and request n (counting from 1) gets half the body.
+    NoRangesBreakAt(usize),
     /// Sends half of each range, then closes (a broken connection).
     Truncate,
     /// The first GET that starts at this offset trickles at ~200 KB/s; every
@@ -104,6 +108,22 @@ fn serve_auth(
                 .iter()
                 .find(|h| h.field.equiv("Range"))
                 .map(|h| h.value.as_str().to_string());
+            if let Mode::NoRangesBreakAt(at) = mode {
+                let full = body.len();
+                let mut b = body.to_vec();
+                if n == at {
+                    b.truncate(full / 2);
+                }
+                let resp = tiny_http::Response::new(
+                    tiny_http::StatusCode(200),
+                    vec![],
+                    std::io::Cursor::new(b),
+                    Some(full),
+                    None,
+                );
+                let _ = req.respond(resp);
+                continue;
+            }
             match (mode, range) {
                 (Mode::NoRanges, _) | (_, None) => {
                     let _ = req.respond(tiny_http::Response::from_data(body.to_vec()));
@@ -441,7 +461,7 @@ fn a_trickling_get_is_cut_and_its_rest_fetched_again() {
     assert_eq!(s.slow_restarts, 1, "{s:?}");
     assert!(t.elapsed().as_secs_f64() < 1.0, "{:?}", t.elapsed());
 
-    // The same server with the watchdog off waits for the trickle.
+    // The same server with the watchdog and the tail splits off waits for the trickle.
     let srv = serve(vec![("big.bin", body.clone())], Mode::Trickle(12 * chunk));
     let d = tmp("trickle-off");
     let items = vec![Item {
@@ -450,11 +470,89 @@ fn a_trickling_get_is_cut_and_its_rest_fetched_again() {
         size: None,
         sha256: None,
     }];
+    let mut o = opts(chunk as u64, 4);
+    o.split_tail = false;
     let t = std::time::Instant::now();
-    let s = fetch(&items, &opts(chunk as u64, 4)).unwrap();
+    let s = fetch(&items, &o).unwrap();
     assert_eq!(std::fs::read(d.join("big.bin")).unwrap(), body);
-    assert_eq!(s.slow_restarts, 0);
+    assert_eq!((s.slow_restarts, s.splits), (0, 0));
     assert!(t.elapsed().as_secs_f64() > 1.0, "{:?}", t.elapsed());
+}
+
+#[test]
+fn an_idle_worker_takes_the_rest_of_a_trickling_range() {
+    // The watchdog off: once the queue is empty, an idle worker splits the
+    // trickling range and fetches its back part on a new GET, recorded once.
+    let chunk = 1 << 20;
+    let body = data(16 * chunk, 31);
+    let srv = serve(vec![("big.bin", body.clone())], Mode::Trickle(12 * chunk));
+    let d = tmp("split");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/big.bin", srv.url)),
+            d.join("big.bin"),
+            Some(body.len() as u64),
+        )
+        .with_sha256(sha(&body)),
+    ];
+    let ranges = Arc::new(Mutex::new(Vec::new()));
+    let mut o = opts(chunk as u64, 4);
+    let r = ranges.clone();
+    o.on_event = Some(Arc::new(move |e| {
+        if let Event::Range { bytes, .. } = e {
+            r.lock().unwrap().push(bytes);
+        }
+    }));
+    let t = std::time::Instant::now();
+    let s = fetch(&items, &o).unwrap();
+    assert_eq!(std::fs::read(d.join("big.bin")).unwrap(), body);
+    assert!(s.splits >= 1 && s.slow_restarts == 0, "{s:?}");
+    // 1 MiB at ~200 KB/s alone would take ~5 s.
+    assert!(t.elapsed().as_secs_f64() < 3.0, "{:?}", t.elapsed());
+    // Every range reported once, with its whole length; nothing counted twice.
+    let r = ranges.lock().unwrap();
+    assert_eq!((r.len(), r.iter().sum::<u64>()), (16, body.len() as u64));
+    assert_eq!(s.moved_bytes, body.len() as u64);
+}
+
+#[test]
+fn a_broken_stream_without_ranges_is_read_again_from_its_start() {
+    let body = data(3 << 20, 41);
+    // Request 1 is the size probe (the file is over one chunk).
+    let s = serve(vec![("w.bin", body.clone())], Mode::NoRangesBreakAt(2));
+    let d = tmp("noranges-break");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/w.bin", s.url)),
+            d.join("w.bin"),
+            Some(body.len() as u64),
+        )
+        .with_sha256(sha(&body)),
+    ];
+    let st = fetch(&items, &opts(1 << 20, 4)).unwrap();
+    assert_eq!(std::fs::read(d.join("w.bin")).unwrap(), body);
+    assert_eq!(st.moved_bytes, body.len() as u64);
+}
+
+#[test]
+fn a_small_unprobed_file_on_a_server_without_ranges_is_read_again_from_its_start() {
+    // Within one chunk and planned: no probe, so the first GET (request 1)
+    // asks for a range, gets 200 and breaks; the retry must not ask for the
+    // rest as a range.
+    let body = data(3 << 20, 43);
+    let s = serve(vec![("w.bin", body.clone())], Mode::NoRangesBreakAt(1));
+    let d = tmp("noranges-small-break");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/w.bin", s.url)),
+            d.join("w.bin"),
+            Some(body.len() as u64),
+        )
+        .with_sha256(sha(&body)),
+    ];
+    let st = fetch(&items, &opts(4 << 20, 4)).unwrap();
+    assert_eq!(std::fs::read(d.join("w.bin")).unwrap(), body);
+    assert_eq!(st.moved_bytes, body.len() as u64);
 }
 
 #[test]

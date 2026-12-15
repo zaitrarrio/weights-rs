@@ -62,7 +62,7 @@ https://r2.example/w/model.safetensors?X-Amz-Signature=… 26843545600 w/model.s
 ```
 
 Options for every subcommand:
-- `-j` concurrent ranges (16);
+- `-j` concurrent ranges (32);
 - `--chunk-mb` (64);
 - `--retries` per range (8);
 - `--read-timeout` seconds before a stalled range is retried (20);
@@ -70,7 +70,15 @@ Options for every subcommand:
   turns it off). A GET that has run at under 1 MB/s for 20 s, or longer than
   3× the recent ranges' time at under a third of their median rate, is cut.
   The part of its range not yet written is requested again on a new
-  connection. R2 now and then serves one GET at 1-3 MB/s for minutes.
+  connection. R2 now and then serves one GET at 1-3 MB/s for minutes. "The
+  recent ranges' time" is their median wait for the first byte plus their
+  size at the median body rate.
+- `--no-split` turns the tail splits off. Once no range is left to start, an
+  idle worker takes the back part of the range in flight expected to finish
+  last, when a new GET (the recent first-byte wait, then the recent rate)
+  would end well before it, split where both should finish together; the
+  range is recorded once both parts are in. A trickling or stalled GET then
+  holds only its front part, and no worker idles while one range is left.
 - `--progress` seconds between progress lines (10);
 - `-H 'Name: value'` an extra header on every HTTP request, size probes
   included (repeatable), e.g. `-H "Authorization: Bearer $TOKEN"`. Values

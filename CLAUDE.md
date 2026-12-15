@@ -13,12 +13,30 @@ State and invariants only.
   binary whenever no RunPod network volume is mounted. fastvideo-rs keeps its own
   `scripts/gpu/r2-fetch.py` (per-part SHA-256 against a pinned manifest,
   serving while the weights arrive), which this crate does not replace.
-- Every transfer is ranges over one shared worker pool; ranges are written
-  in place (`pwrite`) into `DEST.part`, recorded in `DEST.part.done`, and the
-  file is renamed when complete. A destination already at its size is
+- Every transfer is ranges over one shared worker pool (`-j`, 32); ranges are
+  written in place (`pwrite`) into `DEST.part`, recorded in `DEST.part.done`,
+  and the file is renamed when complete. A destination already at its size is
   skipped. Keep a rerun's cost to the missing ranges.
+- Writes go out in blocks of up to 4 MiB (`write_buf`: chunk / 16, 64 KiB to
+  4 MiB) from a per-worker buffer, never one `pwrite` per read: v0.3.0 wrote
+  each TLS record (≤ 16 KB) on its own and spent 35-83 s of kernel time per
+  6 GB on 32 threads writing one file (`docs/runs/2026-12-15-runpod-r2-kv-redis-gpu`).
+- Tail splits (`Options::split_tail`, CLI `--no-split` off): once the queue is
+  empty, an idle worker takes the back part of the in-flight piece expected
+  to finish last, when a new GET would end well before it (`steal`: `Pace`'s
+  median first-byte wait, then the *other* in-flight GETs' median rate,
+  capped by the finished GETs' median, which leans fast and made a first
+  version split 25-76 times a run for nothing), at the point where both
+  should finish together, never inside the block its owner may be reading. A
+  range is recorded (and its `Event::Range` sent) once every piece is in;
+  `an_idle_worker_takes_the_rest_of_a_trickling_range` holds it. Measured
+  (`docs/runs/2026-12-15-runpod-weights-write-blocks-tail-splits`, R2 →
+  RunPod RTX 4090 EU-RO-1, 6 GB): kernel time at `-j 32` 25.9 → 11.6 s; `-j 64`
+  with splits 17.6 s against 21.8 s without on the same host; `-j 64` beat 32
+  on one host and tied on another, so the default stays 32.
 - Straggler watchdog (`Pace`, `--slow-after`): a slow GET is cut and the
-  unwritten rest of its range is requested again, at most 4 cuts per range.
+  unwritten rest of its range is requested again, at most 4 cuts per piece
+  and attempt; "slow" against `Pace`'s median first-byte wait + size / median body rate.
   Cuts are not retries. The rule is fastvideo-rs's `r2-fetch.py` one
   (`docs/ops/r2-weights.md` there: 0.16-0.42 → 1.2-1.6 GB/s on R2).
   `a_trickling_get_is_cut_and_its_rest_fetched_again` holds it.
@@ -38,10 +56,15 @@ State and invariants only.
   carries a value (`errors_and_debug_never_carry_a_header_value`).
 - `Options::cancel` stops ranges at their next read, leaves finished ranges
   recorded and renames nothing; `Options::on_event` reports recorded ranges
-  (never the bytes of a failed or cut attempt), hashing and renames.
+  (each once, with its bytes, however many pieces or attempts wrote them),
+  hashing and renames. A written block stays written: a retry or a cut asks
+  for the rest of its piece only.
 - Presigned GETs cannot be HEADed: sizes come from a `Range: bytes=0-0` GET
   (`Content-Range` total). A server that ignores ranges is read in one
-  stream; with no `Content-Length`, to its end.
+  stream; with no `Content-Length`, to its end. A planned file within one
+  chunk is not probed: its piece is split only after a 206, and a 200 for
+  its whole body marks the file as ignoring ranges, so a retry reads it from
+  0 (`a_small_unprobed_file_on_a_server_without_ranges_is_read_again_from_its_start`).
 - Never log a URL's query string (`redact`, `Http::get`'s errors): presigned
   signatures are credentials. `errors_never_carry_a_presigned_signature`
   holds it.

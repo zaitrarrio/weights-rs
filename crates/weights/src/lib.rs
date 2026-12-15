@@ -4,7 +4,10 @@
 //! default) and the ranges of *all* files share one pool of worker threads
 //! ([`Options::jobs`]), so one 10 GB shard is fetched over many connections at
 //! once instead of one, and a tree of many small files keeps every worker
-//! busy. Each range is written in place (`pwrite`) into `DEST.part`, which is
+//! busy; once no range is left to start, idle workers take the back part of
+//! the slowest range in flight ([`Options::split_tail`]). Each range is read
+//! into a per-worker buffer and written in place in blocks of up to 4 MiB
+//! (`pwrite`, never one call per TLS record) into `DEST.part`, which is
 //! renamed to `DEST` once every range is in; finished ranges are recorded in
 //! `DEST.part.done`, so an interrupted transfer resumes with only the missing
 //! ranges. A destination that already exists at the expected size is skipped.
@@ -198,11 +201,18 @@ pub struct Options {
     /// Straggler watchdog (0: off). A ranged GET that has run this long and
     /// at under 1 MB/s after 20 s, or over 3× the time the recent ranges took
     /// at under a third of their median rate, is cut and its unwritten rest
-    /// requested again on a new connection (at most 4 cuts per range; cuts are
+    /// requested again on a new connection (at most 4 cuts per piece and attempt; cuts are
     /// not retries). R2 now and then serves one GET at 1-3 MB/s for minutes;
     /// fastvideo-rs's `r2-fetch.py` measured 0.16-0.42 GB/s without such a
     /// watchdog and 1.2-1.6 GB/s with it.
     pub slow_after_s: f64,
+    /// Tail splits: once no range is left to start, an idle worker takes the
+    /// back part of the in-flight range expected to finish last, when a new
+    /// GET would end well before the one in flight (from the recent GETs'
+    /// first-byte wait and body rate), at the point where both should finish
+    /// together. A trickling or stalled GET then holds only its front part,
+    /// and every worker stays busy to the end.
+    pub split_tail: bool,
     /// Extra headers on every HTTP request (never logged).
     pub headers: Headers,
     /// Set to stop the transfer: the ranges in flight stop at their next
@@ -219,12 +229,13 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            jobs: 16,
+            jobs: 32,
             chunk: 64 << 20,
             retries: 8,
             progress_s: 10,
             read_timeout_s: 20,
             slow_after_s: 4.0,
+            split_tail: true,
             headers: Headers::default(),
             cancel: None,
             on_event: None,
@@ -242,6 +253,7 @@ impl fmt::Debug for Options {
             .field("progress_s", &self.progress_s)
             .field("read_timeout_s", &self.read_timeout_s)
             .field("slow_after_s", &self.slow_after_s)
+            .field("split_tail", &self.split_tail)
             .field("headers", &self.headers)
             .field("cancel", &self.cancel)
             .field("on_event", &self.on_event.as_ref().map(|_| "Fn"))
@@ -278,6 +290,9 @@ pub struct Stats {
     pub seconds: f64,
     /// GETs the straggler watchdog cut.
     pub slow_restarts: u64,
+    /// Tail splits: ranges in flight whose back part an idle worker took
+    /// ([`Options::split_tail`]).
+    pub splits: u64,
 }
 
 impl Stats {
@@ -591,6 +606,13 @@ struct FileState {
     /// `u64::MAX`: unknown, read to the end of one stream.
     size: u64,
     ranges: bool,
+    /// A ranged source has answered 206 (or the probe said it serves
+    /// ranges). A small planned file is not probed: until its first GET
+    /// answers 206, its piece is not split, and a 200 for its whole body
+    /// is read as a server that ignores ranges.
+    ranges_seen: AtomicBool,
+    /// That 200 came: every later GET of this file reads it from its start.
+    ranges_ignored: AtomicBool,
     part: PathBuf,
     done_path: PathBuf,
     file: File,
@@ -642,13 +664,13 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     let mut sized = Vec::with_capacity(items.len());
     for (item, probe) in items.iter().zip(probes) {
         sized.push(match (item.size, probe) {
-            (Some(s), None) => (Some(s), true),
+            (Some(s), None) => (Some(s), true, false),
             (Some(s), Some((Some(p), _))) if p != s => bail!(
                 "{}: the plan says {s} bytes, the source has {p}",
                 item.dest.display()
             ),
-            (Some(s), Some((_, r))) => (Some(s), r),
-            (None, Some(p)) => p,
+            (Some(s), Some((_, r))) => (Some(s), r, true),
+            (None, Some((p, r))) => (p, r, true),
             (None, None) => unreachable!("probe_all probes every item without a size"),
         });
     }
@@ -656,14 +678,14 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
         let known: Vec<Item> = items
             .iter()
             .zip(&sized)
-            .map(|(it, (s, _))| Item {
+            .map(|(it, (s, _, _))| Item {
                 size: *s,
                 ..it.clone()
             })
             .collect();
         check_space(&known, chunk, 0)?;
     }
-    for (index, (item, (size, ranges))) in items.iter().zip(sized).enumerate() {
+    for (index, (item, (size, ranges, probed))) in items.iter().zip(sized).enumerate() {
         stats.total_bytes += size.unwrap_or(0);
         let size = size.unwrap_or(u64::MAX);
         if size != u64::MAX
@@ -727,6 +749,8 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
             item: item.clone(),
             size,
             ranges,
+            ranges_seen: AtomicBool::new(probed),
+            ranges_ignored: AtomicBool::new(false),
             part,
             done_path,
             file,
@@ -744,6 +768,9 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     let queue = Arc::new(Mutex::new(jobs));
     let moved = Arc::new(AtomicU64::new(0));
     let pace = Arc::new(Pace::new(opts.slow_after_s));
+    let inflight: Arc<Mutex<Vec<Arc<Piece>>>> = Arc::new(Mutex::new(Vec::new()));
+    let splits = Arc::new(AtomicU64::new(0));
+    let buf_len = write_buf(chunk);
     let failed: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let stop = Arc::new(AtomicBool::new(false));
     let reporter = (opts.progress_s > 0 && todo_bytes > 0).then(|| {
@@ -767,54 +794,69 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     });
     let workers: Vec<_> = (0..opts.jobs.max(1))
         .map(|_| {
-            let (files, queue, moved, failed, agent, pace, opts) = (
+            let (files, queue, moved, failed, agent, pace, inflight, splits, opts) = (
                 files.clone(),
                 queue.clone(),
                 moved.clone(),
                 failed.clone(),
                 agent.clone(),
                 pace.clone(),
+                inflight.clone(),
+                splits.clone(),
                 opts.clone(),
             );
             let retries = opts.retries.max(1);
             std::thread::spawn(move || {
+                // One write buffer per worker: a range is written in blocks
+                // of up to `buf_len`, not one `pwrite` per TLS record.
+                let mut buf = vec![0u8; buf_len];
                 loop {
                     if failed.lock().unwrap().is_some() || opts.cancelled() {
                         return;
                     }
-                    let Some(job) = queue.lock().unwrap().pop_front() else {
-                        return;
+                    // A whole range from the queue; once it is empty, the back
+                    // part of the slowest range still in flight.
+                    let next = queue.lock().unwrap().pop_front();
+                    let piece = match next {
+                        Some(job) => Arc::new(Piece::whole(&files[job.file], &job)),
+                        None if !opts.split_tail => return,
+                        None => match steal(&inflight, &pace, buf_len) {
+                            Some(p) => {
+                                splits.fetch_add(1, Ordering::Relaxed);
+                                p
+                            }
+                            None if inflight.lock().unwrap().is_empty() => return,
+                            None => {
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        },
                     };
-                    let f = &files[job.file];
+                    let f = &files[piece.range.file];
+                    inflight.lock().unwrap().push(piece.clone());
                     let mut attempt = 0;
                     let r = loop {
                         attempt += 1;
-                        match transfer(&agent, f, &job, &moved, &pace, &opts) {
-                            Ok(n) => break Ok(n),
-                            Err(_) if opts.cancelled() => return,
+                        match transfer(&agent, f, &piece, &mut buf, &moved, &pace, &opts) {
+                            Ok(()) => break Ok(()),
+                            Err(_) if opts.cancelled() => break Err(None),
                             Err(e) if attempt < retries => {
                                 eprintln!(
                                     "weights: {} range {} attempt {attempt}: {e:#}",
                                     f.item.dest.display(),
-                                    job.index
+                                    piece.range.index
                                 );
                                 std::thread::sleep(Duration::from_millis(250 << attempt.min(6)));
                             }
-                            Err(e) => break Err(e),
+                            Err(e) => break Err(Some(e)),
                         }
                     };
-                    let r = r.and_then(|n| {
-                        writeln!(f.done_log.lock().unwrap(), "{}", job.index)?;
-                        opts.emit(Event::Range {
-                            item: f.index,
-                            bytes: n,
-                        });
-                        // A cancelled run leaves a fully recorded file to the next one.
-                        if f.remaining.fetch_sub(1, Ordering::SeqCst) == 1 && !opts.cancelled() {
-                            finish(f, &opts)?;
-                        }
-                        Ok(())
-                    });
+                    inflight.lock().unwrap().retain(|p| !Arc::ptr_eq(p, &piece));
+                    let r = match r {
+                        Ok(()) => piece.range.piece_done(f, &opts),
+                        Err(None) => return,
+                        Err(Some(e)) => Err(e),
+                    };
                     if let Err(e) = r {
                         failed
                             .lock()
@@ -841,14 +883,200 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     }
     stats.moved_bytes = moved.load(Ordering::SeqCst);
     stats.slow_restarts = pace.cuts.load(Ordering::SeqCst);
+    stats.splits = splits.load(Ordering::SeqCst);
     stats.seconds = t0.elapsed().as_secs_f64();
     Ok(stats)
 }
 
-/// Recent ranged GETs' rates, for the straggler watchdog.
+/// The write block for `chunk`-byte ranges: a range is read into a buffer of
+/// this size and written with one `pwrite` per block (4 MiB for 64 MiB
+/// ranges, never under 64 KiB).
+fn write_buf(chunk: u64) -> usize {
+    (chunk / 16).clamp(64 << 10, 4 << 20) as usize
+}
+
+/// One range (`index` of a file), fetched as one piece or, once an idle worker
+/// splits its rest, as several; recorded when the last piece is in.
+struct RangeState {
+    file: usize,
+    index: u64,
+    /// Pieces not yet complete.
+    pending: AtomicU64,
+    /// Bytes the pieces wrote (an unsized stream's length).
+    written: AtomicU64,
+}
+
+impl RangeState {
+    /// A piece is complete: the last one records the range and may finish the file.
+    fn piece_done(&self, f: &FileState, opts: &Options) -> Result<()> {
+        if self.pending.fetch_sub(1, Ordering::SeqCst) != 1 {
+            return Ok(());
+        }
+        writeln!(f.done_log.lock().unwrap(), "{}", self.index)?;
+        opts.emit(Event::Range {
+            item: f.index,
+            bytes: self.written.load(Ordering::SeqCst),
+        });
+        // A cancelled run leaves a fully recorded file to the next one.
+        if f.remaining.fetch_sub(1, Ordering::SeqCst) == 1 && !opts.cancelled() {
+            finish(f, opts)?;
+        }
+        Ok(())
+    }
+}
+
+/// The bytes `[pos, end)` of a range that one worker fetches. `end` shrinks
+/// when an idle worker takes the back part; `pos` is what is written.
+struct Piece {
+    range: Arc<RangeState>,
+    span: Mutex<Span>,
+}
+
+struct Span {
+    pos: u64,
+    /// `u64::MAX`: an unsized stream, read to its end.
+    end: u64,
+    /// Whether the rest may be split (a ranged source of known size).
+    splittable: bool,
+    /// The current GET: when it was sent, when its first byte came, the
+    /// body bytes received so far.
+    get_start: Instant,
+    first_byte: Option<Instant>,
+    got: u64,
+}
+
+impl Piece {
+    fn whole(f: &FileState, job: &Job) -> Self {
+        let end = if job.len == u64::MAX {
+            u64::MAX
+        } else {
+            job.offset + job.len
+        };
+        Piece {
+            range: Arc::new(RangeState {
+                file: job.file,
+                index: job.index,
+                pending: AtomicU64::new(1),
+                written: AtomicU64::new(0),
+            }),
+            span: Mutex::new(Span {
+                pos: job.offset,
+                end,
+                splittable: f.ranges && f.ranges_seen.load(Ordering::Relaxed) && end != u64::MAX,
+                get_start: Instant::now(),
+                first_byte: None,
+                got: 0,
+            }),
+        }
+    }
+}
+
+/// Take the back part of the in-flight piece that would finish last, when a
+/// new GET for it (first byte after the typical wait, then the rate of the
+/// other GETs in flight) would end well before its owner does. The split point lets both finish
+/// together; the owner keeps at least the block it may be reading into.
+fn steal(inflight: &Mutex<Vec<Arc<Piece>>>, pace: &Pace, buf_len: usize) -> Option<Arc<Piece>> {
+    let (done_rate, ttfb) = pace.typical()?;
+    let min_piece = buf_len as u64;
+    let now = Instant::now();
+    let inflight: Vec<Arc<Piece>> = inflight.lock().unwrap().clone();
+    // Each piece's body rate so far (those 0.5 s past their first byte).
+    let live: Vec<Option<f64>> = inflight
+        .iter()
+        .map(|p| {
+            let s = p.span.lock().unwrap();
+            let el = now.duration_since(s.first_byte?).as_secs_f64();
+            (el >= 0.5).then(|| s.got as f64 / el)
+        })
+        .collect();
+    // A new GET's rate, against piece `i`: the median of the *other* GETs in
+    // flight, never above the finished GETs' median (which leans to the fast
+    // ones); the finished median alone when no other GET is running.
+    let rate_for = |i: usize| -> f64 {
+        let mut v: Vec<f64> = live
+            .iter()
+            .enumerate()
+            .filter(|&(j, r)| j != i && r.is_some_and(|r| r > 0.0))
+            .map(|(_, r)| r.unwrap())
+            .collect();
+        v.sort_by(f64::total_cmp);
+        v.get(v.len() / 2).map_or(done_rate, |&r| r.min(done_rate))
+    };
+    // The owner's expected seconds to its end and its current body rate
+    // (0: stalled), when a GET runs at `rate` after a `ttfb` wait.
+    let eta = |s: &Span, rate: f64| -> (f64, f64) {
+        let rem = (s.end - s.pos) as f64;
+        match s.first_byte {
+            None => {
+                let waited = now.duration_since(s.get_start).as_secs_f64();
+                if waited > 3.0 * ttfb + 1.0 {
+                    (f64::INFINITY, 0.0)
+                } else {
+                    ((ttfb - waited).max(0.0) + rem / rate, rate)
+                }
+            }
+            Some(fb) => {
+                let el = now.duration_since(fb).as_secs_f64();
+                let own = if el < 0.5 { rate } else { s.got as f64 / el };
+                if own <= 0.0 {
+                    (f64::INFINITY, 0.0)
+                } else {
+                    (rem / own, own)
+                }
+            }
+        }
+    };
+    let mut best: Option<(f64, f64, Arc<Piece>)> = None;
+    for (i, p) in inflight.iter().enumerate() {
+        let s = p.span.lock().unwrap();
+        if !s.splittable || s.end - s.pos < buf_len as u64 + min_piece {
+            continue;
+        }
+        let rate = rate_for(i);
+        let (owner, _) = eta(&s, rate);
+        let thief = ttfb + (s.end - s.pos) as f64 / 2.0 / rate;
+        if owner > 2.0 * thief && owner - thief > 0.2 && best.as_ref().is_none_or(|b| owner > b.0) {
+            best = Some((owner, rate, p.clone()));
+        }
+    }
+    let (_, rate, p) = best?;
+    let mut s = p.span.lock().unwrap();
+    if s.end - s.pos < buf_len as u64 + min_piece {
+        return None;
+    }
+    let (_, own) = eta(&s, rate);
+    let rem = (s.end - s.pos) as f64;
+    // Owner keeps x bytes at its rate, the thief the rest after its wait:
+    // x / own = ttfb + (rem - x) / rate.
+    let x = if own <= 0.0 {
+        0.0
+    } else {
+        (ttfb + rem / rate) / (1.0 / own + 1.0 / rate)
+    };
+    let keep = (x as u64).clamp(buf_len as u64, s.end - s.pos - min_piece);
+    let mid = s.pos + keep;
+    let old_end = s.end;
+    s.end = mid;
+    p.range.pending.fetch_add(1, Ordering::SeqCst);
+    Some(Arc::new(Piece {
+        range: p.range.clone(),
+        span: Mutex::new(Span {
+            pos: mid,
+            end: old_end,
+            splittable: true,
+            get_start: Instant::now(),
+            first_byte: None,
+            got: 0,
+        }),
+    }))
+}
+
+/// Recent ranged GETs, for the straggler watchdog and the tail splits: the
+/// wait for the first byte and the body rate after it.
 struct Pace {
     slow_after: f64,
-    rates: Mutex<VecDeque<f64>>,
+    /// `(body bytes / s, seconds to the first byte)` of recent GETs.
+    gets: Mutex<VecDeque<(f64, f64)>>,
     cuts: AtomicU64,
 }
 
@@ -856,34 +1084,43 @@ impl Pace {
     fn new(slow_after: f64) -> Self {
         Self {
             slow_after,
-            rates: Mutex::new(VecDeque::new()),
+            gets: Mutex::new(VecDeque::new()),
             cuts: AtomicU64::new(0),
         }
     }
 
-    /// A finished GET of `bytes` in `secs`.
-    fn record(&self, bytes: u64, secs: f64) {
-        if bytes < 1 << 16 || secs <= 0.0 {
+    /// A finished GET: `bytes` of body in `body_s` after `ttfb_s` waiting.
+    fn record(&self, bytes: u64, ttfb_s: f64, body_s: f64) {
+        if bytes < 1 << 16 || body_s <= 0.0 {
             return;
         }
-        let mut r = self.rates.lock().unwrap();
-        r.push_back(bytes as f64 / secs);
-        if r.len() > 64 {
-            r.pop_front();
+        let mut g = self.gets.lock().unwrap();
+        g.push_back((bytes as f64 / body_s, ttfb_s));
+        if g.len() > 64 {
+            g.pop_front();
         }
     }
 
-    /// The median of the recent rates, once there are 8.
-    fn typical(&self) -> Option<f64> {
-        let mut r: Vec<f64> = self.rates.lock().unwrap().iter().copied().collect();
-        if r.len() < 8 {
+    /// The medians of the recent body rates and first-byte waits, once there
+    /// are 8 GETs.
+    fn typical(&self) -> Option<(f64, f64)> {
+        let g = self.gets.lock().unwrap();
+        if g.len() < 8 {
             return None;
         }
-        r.sort_by(f64::total_cmp);
-        Some(r[r.len() / 2])
+        let med = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        Some((
+            med(g.iter().map(|x| x.0).collect()),
+            med(g.iter().map(|x| x.1).collect()),
+        ))
     }
 
-    /// Why a GET of `size` bytes that moved `n` in `el` seconds should be cut.
+    /// Why a GET for `size` bytes that has run `el` seconds and received `n`
+    /// should be cut: under 1 MB/s after 20 s, or past 3× the typical GET's
+    /// time (first byte + body) at under a third of the typical rate.
     fn verdict(&self, el: f64, n: u64, size: u64) -> Option<String> {
         if self.slow_after <= 0.0 || el < self.slow_after {
             return None;
@@ -891,138 +1128,189 @@ impl Pace {
         let rate = n as f64 / el;
         let typical = self.typical();
         let slow = (el >= 20.0 && rate < 1e6)
-            || typical.is_some_and(|t| el > 3.0 * size as f64 / t && rate < t / 3.0);
+            || typical.is_some_and(|(r, w)| el > 3.0 * (w + size as f64 / r) && rate < r / 3.0);
         slow.then(|| {
             format!("{:.2} MB/s after {el:.1} s", rate / 1e6)
                 + &typical
-                    .map(|t| format!(" (recent ranges {:.0} MB/s)", t / 1e6))
+                    .map(|(r, _)| format!(" (recent ranges {:.0} MB/s)", r / 1e6))
                     .unwrap_or_default()
         })
     }
 }
 
-/// How a read loop ended.
-enum Outcome {
-    Done,
-    Slow(String),
+/// Read `want` bytes (fewer only at the end of the stream) into `buf`,
+/// calling `tick(bytes read so far)` after each read; it may stop early.
+fn fill(
+    r: &mut dyn Read,
+    buf: &mut [u8],
+    opts: &Options,
+    tick: &mut dyn FnMut(usize) -> Option<String>,
+) -> Result<(usize, Option<String>)> {
+    let mut n = 0;
+    while n < buf.len() {
+        if opts.cancelled() {
+            bail!("cancelled");
+        }
+        let k = r.read(&mut buf[n..])?;
+        if k == 0 {
+            break;
+        }
+        n += k;
+        if let Some(why) = tick(n) {
+            return Ok((n, Some(why)));
+        }
+    }
+    Ok((n, None))
 }
 
-/// One range of one file, written at its offset; on a short read the error
-/// leaves the range unrecorded, so a retry or a later run fetches it again.
-/// Returns the bytes written (the range's length, or for an unsized stream
-/// what the server sent).
+/// Fetch a piece: its bytes `[pos, end)` written at their offsets in blocks of
+/// `buf`. Every written block stays written, so a retry, a cut or a later run
+/// asks only for the rest. The range is recorded by the caller.
 fn transfer(
     agent: &Http,
     f: &FileState,
-    job: &Job,
+    piece: &Piece,
+    buf: &mut [u8],
     moved: &AtomicU64,
     pace: &Pace,
     opts: &Options,
-) -> Result<u64> {
-    let mut written = 0u64;
-    let mut buf = vec![0u8; 1 << 20];
-    // Reads until the range is complete; `check(bytes this call, seconds)`
-    // may stop it early.
-    let mut put = |r: &mut dyn Read,
-                   written: &mut u64,
-                   check: &mut dyn FnMut(u64, f64) -> Option<String>|
-     -> Result<Outcome> {
-        let (t, from) = (Instant::now(), *written);
-        let mut last_check = 0.0f64;
-        while *written < job.len {
-            if opts.cancelled() {
-                bail!("cancelled");
-            }
-            let want = (job.len - *written).min(buf.len() as u64) as usize;
-            let n = r.read(&mut buf[..want])?;
-            if n == 0 {
-                if job.len == u64::MAX {
-                    return Ok(Outcome::Done);
-                }
-                bail!("short read: {} of {} bytes", *written, job.len);
-            }
-            f.file.write_all_at(&buf[..n], job.offset + *written)?;
-            *written += n as u64;
-            moved.fetch_add(n as u64, Ordering::Relaxed);
-            let el = t.elapsed().as_secs_f64();
-            if el - last_check >= 0.25 {
-                last_check = el;
-                if let Some(why) = check(*written - from, el) {
-                    return Ok(Outcome::Slow(why));
-                }
-            }
-        }
-        Ok(Outcome::Done)
+) -> Result<()> {
+    // Write `n` bytes of `buf` at the piece's position (clipped to its end,
+    // which a split may have moved). Returns whether the piece is complete.
+    let write = |buf: &[u8], n: usize| -> Result<bool> {
+        let (at, w) = {
+            let s = piece.span.lock().unwrap();
+            (s.pos, (n as u64).min(s.end - s.pos) as usize)
+        };
+        f.file.write_all_at(&buf[..w], at)?;
+        moved.fetch_add(w as u64, Ordering::Relaxed);
+        piece.range.written.fetch_add(w as u64, Ordering::Relaxed);
+        let mut s = piece.span.lock().unwrap();
+        s.pos += w as u64;
+        Ok(s.pos >= s.end)
     };
-    let r = match &f.item.src {
+    // The next block: up to the buffer, never past the piece's end.
+    let block = |buf_len: usize| -> Option<usize> {
+        let s = piece.span.lock().unwrap();
+        (s.pos < s.end).then(|| (s.end - s.pos).min(buf_len as u64) as usize)
+    };
+    match &f.item.src {
         Source::Path(p) => {
             let src = File::open(p).with_context(|| format!("{}", p.display()))?;
-            put(
-                &mut ReadAt {
-                    f: &src,
-                    pos: job.offset,
-                },
-                &mut written,
-                &mut |_, _| None,
-            )
-            .map(|_| ())
+            while let Some(want) = block(buf.len()) {
+                let at = piece.span.lock().unwrap().pos;
+                let mut rd = ReadAt { f: &src, pos: at };
+                let (n, _) = fill(&mut rd, &mut buf[..want], opts, &mut |_| None)?;
+                if n < want {
+                    bail!("{}: short read at {}", p.display(), at + n as u64);
+                }
+                write(buf, n)?;
+            }
+            Ok(())
         }
         Source::Url(u) => {
-            let ranged = f.ranges && f.size > 0 && f.size != u64::MAX;
+            let mut ranged = f.ranges
+                && !f.ranges_ignored.load(Ordering::Relaxed)
+                && f.size > 0
+                && f.size != u64::MAX;
             let mut cuts = 0u32;
             loop {
-                let (start, rest) = (job.offset + written, job.len - written);
-                let range = ranged.then(|| (start, job.offset + job.len - 1));
+                let (start, end) = {
+                    let mut s = piece.span.lock().unwrap();
+                    if !ranged && s.pos > 0 {
+                        // Without ranges a new GET sends the body from its
+                        // start: write it again from there.
+                        moved.fetch_sub(s.pos, Ordering::Relaxed);
+                        piece.range.written.fetch_sub(s.pos, Ordering::Relaxed);
+                        s.pos = 0;
+                    }
+                    if s.pos >= s.end {
+                        return Ok(());
+                    }
+                    s.get_start = Instant::now();
+                    s.first_byte = None;
+                    s.got = 0;
+                    (s.pos, s.end)
+                };
+                let range = ranged.then(|| (start, end - 1));
                 let t = Instant::now();
-                let resp = match agent.get(u, range) {
-                    Ok(r) => r,
-                    Err(e) => break Err(e),
-                };
-                if f.ranges && f.size > 0 && resp.status() != 206 && !(start == 0 && rest == f.size)
-                {
-                    break Err(anyhow::anyhow!(
-                        "GET {}: status {} for a range",
-                        redact(u),
-                        resp.status()
-                    ));
+                let resp = agent.get(u, range)?;
+                let ttfb = t.elapsed().as_secs_f64();
+                let t_body = Instant::now();
+                piece.span.lock().unwrap().first_byte = Some(t_body);
+                if ranged && resp.status() == 206 {
+                    if !f.ranges_seen.swap(true, Ordering::Relaxed) {
+                        piece.span.lock().unwrap().splittable = true;
+                    }
+                } else if ranged {
+                    if !(start == 0 && end == f.size) {
+                        bail!("GET {}: status {} for a range", redact(u), resp.status());
+                    }
+                    // The whole body for an unprobed file: the server ignores
+                    // ranges, so a retry starts again from 0.
+                    ranged = false;
+                    f.ranges_ignored.store(true, Ordering::Relaxed);
                 }
+                let mut reader = resp.into_reader();
                 let watch = ranged && cuts < 4;
-                let mut check = |n: u64, el: f64| {
-                    if watch {
-                        pace.verdict(el, n, rest)
-                    } else {
+                let size = end - start;
+                let mut got = 0u64;
+                let mut last_check = 0.0f64;
+                let slow = loop {
+                    let Some(want) = block(buf.len()) else {
+                        break None; // a split left the rest to another worker
+                    };
+                    let (n, why) = fill(&mut reader, &mut buf[..want], opts, &mut |k| {
+                        let el = t.elapsed().as_secs_f64();
+                        let g = got + k as u64;
+                        piece.span.lock().unwrap().got = g;
+                        if watch && el - last_check >= 0.25 {
+                            last_check = el;
+                            return pace.verdict(el, g, size);
+                        }
                         None
+                    })?;
+                    got += n as u64;
+                    let complete = n > 0 && write(buf, n)?;
+                    if why.is_some() {
+                        break why;
+                    }
+                    if n < want {
+                        if end == u64::MAX {
+                            // An unsized stream: its end is where it stops.
+                            let mut s = piece.span.lock().unwrap();
+                            s.end = s.pos;
+                            break None;
+                        }
+                        let s = piece.span.lock().unwrap();
+                        bail!("short read: {} of {} bytes", s.pos - start, s.end - start);
+                    }
+                    if complete {
+                        pace.record(got, ttfb, t_body.elapsed().as_secs_f64());
+                        break None;
                     }
                 };
-                match put(&mut resp.into_reader(), &mut written, &mut check) {
-                    Ok(Outcome::Done) => {
-                        pace.record(rest, t.elapsed().as_secs_f64());
-                        break Ok(());
-                    }
-                    Ok(Outcome::Slow(why)) => {
+                match slow {
+                    None => return Ok(()),
+                    Some(why) => {
                         // Dropping the reader closes the connection; the rest
-                        // of the range goes out on a fresh one.
+                        // of the piece goes out on a fresh one.
                         cuts += 1;
                         pace.cuts.fetch_add(1, Ordering::Relaxed);
+                        let s = piece.span.lock().unwrap();
                         eprintln!(
-                            "weights: {} range {}: cut a slow GET ({why}), {} of {} bytes in; \
+                            "weights: {} range {}: cut a slow GET ({why}), {} bytes in, {} to go; \
                              fetching the rest again",
                             f.item.dest.display(),
-                            job.index,
-                            written,
-                            job.len
+                            piece.range.index,
+                            s.pos - start,
+                            s.end - s.pos
                         );
                     }
-                    Err(e) => break Err(e),
                 }
             }
         }
-    };
-    if r.is_err() {
-        // Count only what lands in a recorded range.
-        moved.fetch_sub(written, Ordering::Relaxed);
     }
-    r.map(|()| written)
 }
 
 struct ReadAt<'a> {
