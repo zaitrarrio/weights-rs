@@ -9,7 +9,8 @@
 //! Every file is cut into ranges shared by one pool of workers (`-j`), written
 //! in place into `DEST.part` and renamed when complete (after its SHA-256 is
 //! checked, when one is given); a rerun resumes the missing ranges and skips
-//! finished files. `-H 'Name: value'` adds a header to every HTTP request.
+//! finished files. Once no range is left to start, idle workers split the
+//! slowest ranges in flight (`--no-split`: off). `-H 'Name: value'` adds a header to every HTTP request.
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
@@ -32,7 +33,7 @@ struct Cli {
 #[derive(Args)]
 struct Opts {
     /// Concurrent ranges across all files.
-    #[arg(short = 'j', long, default_value_t = 16, global = true)]
+    #[arg(short = 'j', long, default_value_t = 32, global = true)]
     jobs: usize,
     /// Range size in MiB.
     #[arg(long, default_value_t = 64, global = true)]
@@ -50,6 +51,10 @@ struct Opts {
     /// recent ranges' pace is cut and its rest fetched again (0: off).
     #[arg(long, default_value_t = 4.0, global = true)]
     slow_after: f64,
+    /// No tail splits: once the queue is empty, idle workers stop instead of
+    /// taking the back part of the slowest range in flight.
+    #[arg(long, global = true)]
+    no_split: bool,
     /// An extra HTTP request header, `Name: value` (repeatable; never logged).
     #[arg(short = 'H', long = "header", global = true)]
     headers: Vec<String>,
@@ -99,6 +104,7 @@ fn main() -> Result<()> {
         progress_s: cli.opts.progress,
         read_timeout_s: cli.opts.read_timeout,
         slow_after_s: cli.opts.slow_after,
+        split_tail: !cli.opts.no_split,
         headers,
         ..Options::default()
     };
@@ -126,11 +132,14 @@ fn main() -> Result<()> {
         s.total_bytes as f64 / 1e9,
         s.seconds,
         s.rate_gbps(),
-        if s.slow_restarts > 0 {
-            format!(", {} slow GETs cut", s.slow_restarts)
-        } else {
-            String::new()
-        }
+        [
+            (s.slow_restarts, "slow GETs cut"),
+            (s.splits, "tail splits")
+        ]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, w)| format!(", {n} {w}"))
+        .collect::<String>()
     );
     Ok(())
 }
