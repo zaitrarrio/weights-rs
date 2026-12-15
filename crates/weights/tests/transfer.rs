@@ -29,7 +29,8 @@ enum Mode {
     NoRanges,
     /// As `NoRanges`, but the second request (the first GET after the size
     /// probe) gets half the body, then the connection closes.
-    NoRangesBreakOnce,
+    /// No ranges, and request n (counting from 1) gets half the body.
+    NoRangesBreakAt(usize),
     /// Sends half of each range, then closes (a broken connection).
     Truncate,
     /// The first GET that starts at this offset trickles at ~200 KB/s; every
@@ -107,11 +108,11 @@ fn serve_auth(
                 .iter()
                 .find(|h| h.field.equiv("Range"))
                 .map(|h| h.value.as_str().to_string());
-            if matches!(mode, Mode::NoRangesBreakOnce) {
+            if let Mode::NoRangesBreakAt(at) = mode {
                 let full = body.len();
                 let mut b = body.to_vec();
-                if n == 2 {
-                    b.truncate(full / 2); // the first GET after the size probe
+                if n == at {
+                    b.truncate(full / 2);
                 }
                 let resp = tiny_http::Response::new(
                     tiny_http::StatusCode(200),
@@ -517,7 +518,8 @@ fn an_idle_worker_takes_the_rest_of_a_trickling_range() {
 #[test]
 fn a_broken_stream_without_ranges_is_read_again_from_its_start() {
     let body = data(3 << 20, 41);
-    let s = serve(vec![("w.bin", body.clone())], Mode::NoRangesBreakOnce);
+    // Request 1 is the size probe (the file is over one chunk).
+    let s = serve(vec![("w.bin", body.clone())], Mode::NoRangesBreakAt(2));
     let d = tmp("noranges-break");
     let items = vec![
         Item::new(
@@ -528,6 +530,27 @@ fn a_broken_stream_without_ranges_is_read_again_from_its_start() {
         .with_sha256(sha(&body)),
     ];
     let st = fetch(&items, &opts(1 << 20, 4)).unwrap();
+    assert_eq!(std::fs::read(d.join("w.bin")).unwrap(), body);
+    assert_eq!(st.moved_bytes, body.len() as u64);
+}
+
+#[test]
+fn a_small_unprobed_file_on_a_server_without_ranges_is_read_again_from_its_start() {
+    // Within one chunk and planned: no probe, so the first GET (request 1)
+    // asks for a range, gets 200 and breaks; the retry must not ask for the
+    // rest as a range.
+    let body = data(3 << 20, 43);
+    let s = serve(vec![("w.bin", body.clone())], Mode::NoRangesBreakAt(1));
+    let d = tmp("noranges-small-break");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/w.bin", s.url)),
+            d.join("w.bin"),
+            Some(body.len() as u64),
+        )
+        .with_sha256(sha(&body)),
+    ];
+    let st = fetch(&items, &opts(4 << 20, 4)).unwrap();
     assert_eq!(std::fs::read(d.join("w.bin")).unwrap(), body);
     assert_eq!(st.moved_bytes, body.len() as u64);
 }

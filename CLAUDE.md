@@ -35,8 +35,8 @@ State and invariants only.
   with splits 17.6 s against 21.8 s without on the same host; `-j 64` beat 32
   on one host and tied on another, so the default stays 32.
 - Straggler watchdog (`Pace`, `--slow-after`): a slow GET is cut and the
-  unwritten rest of its range is requested again, at most 4 cuts per range;
-  "slow" against `Pace`'s median first-byte wait + size / median body rate.
+  unwritten rest of its range is requested again, at most 4 cuts per piece
+  and attempt; "slow" against `Pace`'s median first-byte wait + size / median body rate.
   Cuts are not retries. The rule is fastvideo-rs's `r2-fetch.py` one
   (`docs/ops/r2-weights.md` there: 0.16-0.42 → 1.2-1.6 GB/s on R2).
   `a_trickling_get_is_cut_and_its_rest_fetched_again` holds it.
@@ -61,7 +61,10 @@ State and invariants only.
   for the rest of its piece only.
 - Presigned GETs cannot be HEADed: sizes come from a `Range: bytes=0-0` GET
   (`Content-Range` total). A server that ignores ranges is read in one
-  stream; with no `Content-Length`, to its end.
+  stream; with no `Content-Length`, to its end. A planned file within one
+  chunk is not probed: its piece is split only after a 206, and a 200 for
+  its whole body marks the file as ignoring ranges, so a retry reads it from
+  0 (`a_small_unprobed_file_on_a_server_without_ranges_is_read_again_from_its_start`).
 - Never log a URL's query string (`redact`, `Http::get`'s errors): presigned
   signatures are credentials. `errors_never_carry_a_presigned_signature`
   holds it.

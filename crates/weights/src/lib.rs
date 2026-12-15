@@ -201,7 +201,7 @@ pub struct Options {
     /// Straggler watchdog (0: off). A ranged GET that has run this long and
     /// at under 1 MB/s after 20 s, or over 3× the time the recent ranges took
     /// at under a third of their median rate, is cut and its unwritten rest
-    /// requested again on a new connection (at most 4 cuts per range; cuts are
+    /// requested again on a new connection (at most 4 cuts per piece and attempt; cuts are
     /// not retries). R2 now and then serves one GET at 1-3 MB/s for minutes;
     /// fastvideo-rs's `r2-fetch.py` measured 0.16-0.42 GB/s without such a
     /// watchdog and 1.2-1.6 GB/s with it.
@@ -606,6 +606,13 @@ struct FileState {
     /// `u64::MAX`: unknown, read to the end of one stream.
     size: u64,
     ranges: bool,
+    /// A ranged source has answered 206 (or the probe said it serves
+    /// ranges). A small planned file is not probed: until its first GET
+    /// answers 206, its piece is not split, and a 200 for its whole body
+    /// is read as a server that ignores ranges.
+    ranges_seen: AtomicBool,
+    /// That 200 came: every later GET of this file reads it from its start.
+    ranges_ignored: AtomicBool,
     part: PathBuf,
     done_path: PathBuf,
     file: File,
@@ -657,13 +664,13 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
     let mut sized = Vec::with_capacity(items.len());
     for (item, probe) in items.iter().zip(probes) {
         sized.push(match (item.size, probe) {
-            (Some(s), None) => (Some(s), true),
+            (Some(s), None) => (Some(s), true, false),
             (Some(s), Some((Some(p), _))) if p != s => bail!(
                 "{}: the plan says {s} bytes, the source has {p}",
                 item.dest.display()
             ),
-            (Some(s), Some((_, r))) => (Some(s), r),
-            (None, Some(p)) => p,
+            (Some(s), Some((_, r))) => (Some(s), r, true),
+            (None, Some((p, r))) => (p, r, true),
             (None, None) => unreachable!("probe_all probes every item without a size"),
         });
     }
@@ -671,14 +678,14 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
         let known: Vec<Item> = items
             .iter()
             .zip(&sized)
-            .map(|(it, (s, _))| Item {
+            .map(|(it, (s, _, _))| Item {
                 size: *s,
                 ..it.clone()
             })
             .collect();
         check_space(&known, chunk, 0)?;
     }
-    for (index, (item, (size, ranges))) in items.iter().zip(sized).enumerate() {
+    for (index, (item, (size, ranges, probed))) in items.iter().zip(sized).enumerate() {
         stats.total_bytes += size.unwrap_or(0);
         let size = size.unwrap_or(u64::MAX);
         if size != u64::MAX
@@ -742,6 +749,8 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
             item: item.clone(),
             size,
             ranges,
+            ranges_seen: AtomicBool::new(probed),
+            ranges_ignored: AtomicBool::new(false),
             part,
             done_path,
             file,
@@ -953,7 +962,7 @@ impl Piece {
             span: Mutex::new(Span {
                 pos: job.offset,
                 end,
-                splittable: f.ranges && end != u64::MAX,
+                splittable: f.ranges && f.ranges_seen.load(Ordering::Relaxed) && end != u64::MAX,
                 get_start: Instant::now(),
                 first_byte: None,
                 got: 0,
@@ -1200,7 +1209,10 @@ fn transfer(
             Ok(())
         }
         Source::Url(u) => {
-            let ranged = f.ranges && f.size > 0 && f.size != u64::MAX;
+            let mut ranged = f.ranges
+                && !f.ranges_ignored.load(Ordering::Relaxed)
+                && f.size > 0
+                && f.size != u64::MAX;
             let mut cuts = 0u32;
             loop {
                 let (start, end) = {
@@ -1226,9 +1238,18 @@ fn transfer(
                 let ttfb = t.elapsed().as_secs_f64();
                 let t_body = Instant::now();
                 piece.span.lock().unwrap().first_byte = Some(t_body);
-                if f.ranges && f.size > 0 && resp.status() != 206 && !(start == 0 && end == f.size)
-                {
-                    bail!("GET {}: status {} for a range", redact(u), resp.status());
+                if ranged && resp.status() == 206 {
+                    if !f.ranges_seen.swap(true, Ordering::Relaxed) {
+                        piece.span.lock().unwrap().splittable = true;
+                    }
+                } else if ranged {
+                    if !(start == 0 && end == f.size) {
+                        bail!("GET {}: status {} for a range", redact(u), resp.status());
+                    }
+                    // The whole body for an unprobed file: the server ignores
+                    // ranges, so a retry starts again from 0.
+                    ranged = false;
+                    f.ranges_ignored.store(true, Ordering::Relaxed);
                 }
                 let mut reader = resp.into_reader();
                 let watch = ranged && cuts < 4;
