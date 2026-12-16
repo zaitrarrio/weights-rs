@@ -1,3 +1,7 @@
 /target
 /node_modules
 __pycache__/
+/cache/target
+/cache/build
+/cache/.dev.vars
+/cache/.wrangler

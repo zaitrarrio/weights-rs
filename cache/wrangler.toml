@@ -1,0 +1,37 @@
+# weights-cache: the read-through cache in front of fv-weights, in Rust (src/lib.rs).
+# Deploy: cd cache && npx wrangler@4 deploy; secret: npx wrangler@4 secret put SIGN_KEY
+name = "weights-cache"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[build]
+command = "worker-build --release"
+
+[vars]
+CHUNK_MIB = "16"
+TTL_DAYS = "7"
+# KV writes in flight per isolate (each holds a 16 MiB piece)
+FILLS = "2"
+# Durable Objects the pieces are spread over (store=do)
+SHARDS = "64"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "fv-weights"
+
+[[kv_namespaces]]
+binding = "CACHE"
+# `npx wrangler@4 kv namespace create weights-cache`; this id is a placeholder
+id = "00000000000000000000000000000000"
+
+[[durable_objects.bindings]]
+name = "SHARD"
+class_name = "Shard"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Shard"]
+
+[observability]
+enabled = true
