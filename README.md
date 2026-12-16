@@ -101,14 +101,16 @@ scripts download. Versions and release notes come from Conventional Commit PR ti
 ## KV cache (`cache/`)
 
 `cache/worker.js` is a Cloudflare Worker in front of `fv-weights`. It serves
-`GET /o/<key>?exp=…&sig=…` with ranges. `sig` is an HMAC of the key and the
-expiry under the Worker's `SIGN_KEY`, so a URL is its own authorization, like
-a presigned one, and boxes hold no key.
+`GET /o/<key>?exp=…&size=…&etag=…&sig=…` with ranges. `sig` is an HMAC of the
+key, the expiry and the object's size and etag under the Worker's `SIGN_KEY`.
+A URL is therefore its own authorization, like a presigned one, so boxes hold
+no key. It also names the object's version, so the Worker reads no R2 head.
 
 The object is served in 16 MiB pieces keyed by its etag. Each piece is read
 from KV when it is there. A missing piece is read from R2 for the response,
-then written to KV (7-day expiry), so the next reader gets it from KV.
-`x-weights-cache: <pieces from KV>/<pieces>` says which.
+then written to KV (7-day expiry), so the next reader gets it from KV. Every
+piece's lookup starts at once, and the response starts on the first one's.
+The Worker's log line `cache <from KV>/<pieces>` says which were hits.
 
 `scripts/cache/plan.py PREFIX…` writes plans for every key under the
 prefixes, each with the cache's signed GET and the R2 presigned GET as its
