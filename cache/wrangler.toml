@@ -8,6 +8,8 @@ workers_dev = true
 [vars]
 CHUNK_MIB = "16"
 TTL_DAYS = "7"
+# KV writes in flight per isolate (each holds a 16 MiB piece)
+FILLS = "2"
 
 [[r2_buckets]]
 binding = "BUCKET"

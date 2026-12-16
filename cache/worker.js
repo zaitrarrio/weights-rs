@@ -74,12 +74,15 @@ async function pieceKey(key, etag, i) {
   return `c/${d}/${i}`;
 }
 
-// Pieces being written to KV by this isolate (one writer per piece).
+// Pieces being written to KV by this isolate (one writer per piece), at
+// most FILLS (2) at once: a KV write holds its 16 MiB until it is stored, and
+// an isolate has 128 MB for everything it serves (64 cold GETs at once ran it
+// out of memory). A piece skipped now is filled by a later read.
 const filling = new Set();
 
 /// Write piece `i` (`len` bytes at `off`) of `key` to KV from R2.
 async function fill(env, key, etag, kvKey, off, len, ttl) {
-  if (filling.has(kvKey)) return;
+  if (filling.has(kvKey) || filling.size >= Number(env.FILLS || 2)) return;
   filling.add(kvKey);
   try {
     const o = await env.BUCKET.get(key, { range: { offset: off, length: len }, onlyIf: { etagMatches: etag } });

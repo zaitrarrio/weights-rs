@@ -22,7 +22,7 @@ const streamOf = (bytes) =>
     },
   });
 
-function env(objects, { chunkMib = 1 } = {}) {
+function env(objects, { chunkMib = 1, putDelayMs = 0 } = {}) {
   const kv = new Map();
   const calls = { r2get: 0, put: 0 };
   return {
@@ -32,6 +32,7 @@ function env(objects, { chunkMib = 1 } = {}) {
       calls,
       SIGN_KEY: "k".repeat(32),
       CHUNK_MIB: String(chunkMib),
+      FILLS: "8",
       TTL_DAYS: "7",
       BUCKET: {
         async head(k) {
@@ -54,6 +55,7 @@ function env(objects, { chunkMib = 1 } = {}) {
         },
         async put(k, stream, opts) {
           calls.put++;
+          if (putDelayMs) await new Promise((r) => setTimeout(r, putDelayMs));
           const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
           kv.set(k, { bytes, meta: opts.metadata, ttl: opts.expirationTtl });
         },
@@ -204,4 +206,18 @@ test("a URL that signs the object's size and etag reads no head", async () => {
   const { env: e2 } = env({ s: obj });
   const bad = await get(e2, "s", "bytes=0-9", { obj: stale }).catch((err) => err);
   assert.ok(bad instanceof Error || bad.body.length < 10);
+});
+
+test("fills in flight are capped per isolate; a later read fills the rest", async () => {
+  const obj = object(6 * MIB);
+  // KV writes take a while (about 3 s per 16 MiB value in 2026-12-15's run).
+  const { env: e, kv } = env({ f: obj }, { putDelayMs: 50 });
+  e.FILLS = "1";
+  const ranges = Array.from({ length: 6 }, (_, i) => `bytes=${i * MIB}-${(i + 1) * MIB - 1}`);
+  // Six cold GETs at once: every one is served, but one piece is written at a time.
+  const rs = await Promise.all(ranges.map((r) => get(e, "f", r)));
+  rs.forEach((r, i) => assert.deepEqual(r.body, obj.subarray(i * MIB, (i + 1) * MIB)));
+  assert.ok(kv.size >= 1 && kv.size < 6, `${kv.size} pieces filled at once`);
+  for (const r of ranges) await get(e, "f", r);
+  assert.equal(kv.size, 6, "later reads fill the pieces skipped");
 });
