@@ -44,6 +44,14 @@ State and invariants only.
   Cuts are not retries. The rule is fastvideo-rs's `r2-fetch.py` one
   (`docs/ops/r2-weights.md` there: 0.16-0.42 → 1.2-1.6 GB/s on R2).
   `a_trickling_get_is_cut_and_its_rest_fetched_again` holds it.
+- Optional fallback source per item (`Item::fallback`, plan token
+  `fallback=SOURCE`, a `trees` plan value `{"url", "fallback"}`, CLI
+  `--fallback`): when a fetch fails (a range out of retries, a probe, a
+  SHA-256 mismatch), the items not yet complete that have one are fetched
+  again from it, once, keeping their recorded ranges; the first source then
+  gets 3 attempts per range. For a cache with R2 behind it. The Cloudflare
+  KV cache it was built for was dropped
+  (`docs/runs/2026-12-16-runpod-weights-kv-cache`).
 - Optional SHA-256 per item (`Item::sha256`, plan token `sha256=<64 hex>`
   after `SOURCE [SIZE] DEST`): the file is hashed after its last range and
   before the rename; a mismatch removes `DEST.part` and `DEST.part.done` and

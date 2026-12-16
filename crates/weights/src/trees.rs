@@ -219,7 +219,7 @@ pub enum Origin {
 }
 
 /// A plan's URL for one key: `url`, and `fallback` when the plan gives one
-/// (`{"url": …, "fallback": …}`, e.g. the KV cache's signed GET with the R2
+/// (`{"url": …, "fallback": …}`, e.g. a cache's GET with the R2
 /// presigned GET behind it; [`Item::fallback`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanUrl {

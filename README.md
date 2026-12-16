@@ -61,8 +61,8 @@ https://r2.example/w/model.safetensors?X-Amz-Signature=… 26843545600 w/model.s
 /runpod-volume/w/config.json w/config.json
 ```
 
-`fallback=SOURCE` names a second source of the same bytes (e.g. the R2 GET
-behind the KV cache below). When the transfer fails (a range out of retries,
+`fallback=SOURCE` names a second source of the same bytes (e.g. the R2
+presigned GET behind a cache). When the transfer fails (a range out of retries,
 a probe, a SHA-256 mismatch), files not yet complete that have one are
 fetched again from it, keeping the ranges already recorded. The first source
 then gets 3 attempts per range, not `--retries`.
@@ -97,34 +97,6 @@ Releases carry the binary for x86_64 and aarch64 Linux (static musl) and aarch64
 `weights-<version>-<target>.tar.gz` with a `.sha256`, plus the bare `weights-x86_64-linux` the boot
 scripts download. Versions and release notes come from Conventional Commit PR titles
 (`feat:`, `fix:`, `perf:`, `!` for breaking) through semantic-release.
-
-## KV cache (`cache/`)
-
-`cache/worker.js` is a Cloudflare Worker in front of `fv-weights`. It serves
-`GET /o/<key>?exp=…&size=…&etag=…&sig=…` with ranges. `sig` is an HMAC of the
-key, the expiry and the object's size and etag under the Worker's `SIGN_KEY`.
-A URL is therefore its own authorization, like a presigned one, so boxes hold
-no key. It also names the object's version, so the Worker reads no R2 head.
-
-The object is served in 16 MiB pieces keyed by its etag. Each piece is read
-from KV when it is there. A missing piece is read from R2 for the response,
-then written to KV (7-day expiry), so the next reader gets it from KV. Every
-piece's lookup starts at once, and the response starts on the first one's.
-The Worker's log line `cache <from KV>/<pieces>` says which were hits.
-
-`scripts/cache/plan.py PREFIX…` writes plans for every key under the
-prefixes, each with the cache's signed GET and the R2 presigned GET as its
-fallback. It needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
-`WEIGHTS_CACHE_URL` and `WEIGHTS_CACHE_SIGN_KEY`, and runs where the keys
-live, never on a box:
-- `--json` writes the `trees` plan (`{"key": {"url": …, "fallback": …}}`);
-- `--lines` writes `weights plan` lines.
-
-The crate's SHA-256 check covers the cache: a wrong piece fails the hash, and
-the file is fetched again from R2.
-
-Deploy: `cd cache && npx wrangler@4 deploy` (bindings in `wrangler.toml`),
-`npx wrangler@4 secret put SIGN_KEY`. Tests: `node --test cache/*.test.mjs`.
 
 ## Library
 

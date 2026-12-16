@@ -18,7 +18,7 @@ bucket_name = "fv-weights"
 [[kv_namespaces]]
 binding = "CACHE"
 # created with `npx wrangler@4 kv namespace create weights-cache`
-id = "6a8a2d3ab1984853a3cd43f6d29c57bf"
+id = "<deleted namespace>"
 
 [observability]
 enabled = true

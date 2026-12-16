@@ -11,8 +11,8 @@
 //! checked, when one is given); a rerun resumes the missing ranges and skips
 //! finished files. Once no range is left to start, idle workers split the
 //! slowest ranges in flight (`--no-split`: off). `-H 'Name: value'` adds a header to every HTTP request.
-//! A fallback source (e.g. the R2 presigned GET behind the KV cache in
-//! `cache/`) takes over a file the first source failed.
+//! A fallback source (e.g. the R2 presigned GET behind a cache) takes over a
+//! file the first source failed.
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
