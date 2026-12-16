@@ -64,15 +64,15 @@ function env(objects, { chunkMib = 1, putDelayMs = 0 } = {}) {
   };
 }
 
-async function get(e, key, range, { exp = Math.floor(Date.now() / 1000) + 3600, sig, obj } = {}) {
+async function get(e, key, range, { exp = Math.floor(Date.now() / 1000) + 3600, sig, obj, kv0 } = {}) {
   sig ??= await sign(e.SIGN_KEY, key, exp, obj);
   const waits = [];
   const ctx = { waitUntil: (p) => waits.push(p) };
   const v = obj ? `&size=${obj.size}&etag=${encodeURIComponent(obj.etag)}` : "";
-  const url = `https://cache.test/o/${encodeURIComponent(key)}?exp=${exp}${v}&sig=${sig}`;
+  const url = `https://cache.test/o/${encodeURIComponent(key)}?exp=${exp}${v}&sig=${sig}${kv0 ? "&kv=0" : ""}`;
   const headers = range ? { range } : {};
-  const r = await worker.fetch(new Request(url, { headers }), e, ctx);
   const r2 = e.calls.r2get;
+  const r = await worker.fetch(new Request(url, { headers }), e, ctx);
   const body = r.body ? new Uint8Array(await new Response(r.body).arrayBuffer()) : new Uint8Array();
   // Settle the fills too (they may add more).
   for (let n = 0; n < waits.length; n++) await waits[n];
@@ -220,4 +220,14 @@ test("fills in flight are capped per isolate; a later read fills the rest", asyn
   assert.ok(kv.size >= 1 && kv.size < 6, `${kv.size} pieces filled at once`);
   for (const r of ranges) await get(e, "f", r);
   assert.equal(kv.size, 6, "later reads fill the pieces skipped");
+});
+
+test("kv=0 reads the range from R2 and leaves KV alone", async () => {
+  const obj = object(3 * MIB + 5);
+  const { env: e, kv } = env({ k: obj });
+  const r = await get(e, "k", "bytes=100-2097251", { kv0: true });
+  assert.equal(r.r.status, 206);
+  assert.deepEqual(r.body, obj.subarray(100, 2097252));
+  assert.equal(r.r2reads, 1);
+  assert.equal(kv.size, 0);
 });

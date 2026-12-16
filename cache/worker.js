@@ -154,6 +154,14 @@ export default {
     const status = range ? 206 : 200;
     if (req.method === "HEAD" || len === 0) return new Response(null, { status, headers });
 
+    // `kv=0`: the range straight from R2 through this Worker, KV untouched
+    // (unsigned: it only gives up the cache; for measurements and debugging).
+    if (u.searchParams.get("kv") === "0") {
+      const o = await env.BUCKET.get(key, { range: { offset: a, length: len }, onlyIf: { etagMatches: h.etag } });
+      if (!o || !o.body) return new Response("changed or gone in R2", { status: 409 });
+      return new Response(o.body, { status, headers });
+    }
+
     const chunk = Number(env.CHUNK_MIB || 16) * 1024 * 1024;
     const ttl = Number(env.TTL_DAYS || 7) * 86400;
     const first = Math.floor(a / chunk);
