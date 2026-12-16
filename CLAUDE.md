@@ -50,8 +50,8 @@ State and invariants only.
   SHA-256 mismatch), the items not yet complete that have one are fetched
   again from it, once, keeping their recorded ranges; the first source then
   gets 3 attempts per range. For a cache with R2 behind it. The Cloudflare
-  KV cache it was built for was dropped
-  (`docs/runs/2026-12-16-runpod-weights-kv-cache`).
+  KV cache it was built for is parked, its
+  code and tests kept in `docs/runs/2026-12-16-runpod-weights-kv-cache`.
 - Optional SHA-256 per item (`Item::sha256`, plan token `sha256=<64 hex>`
   after `SOURCE [SIZE] DEST`): the file is hashed after its last range and
   before the rename; a mismatch removes `DEST.part` and `DEST.part.done` and

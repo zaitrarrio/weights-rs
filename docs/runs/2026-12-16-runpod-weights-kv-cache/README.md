@@ -1,11 +1,16 @@
-# 2026-12-16: a read-through Cloudflare KV cache in front of R2 (dropped)
+# 2026-12-16: a read-through Cloudflare KV cache in front of R2 (parked)
 
 A Cloudflare Worker in front of `fv-weights` (`worker.js`, `wrangler.toml`, `plan.py` here). It
 answered signed ranged GETs (an HMAC of key, expiry, size and etag; no keys on boxes). Each GET was
 served in 16 MiB KV pieces, and a missing piece was read from R2 and written to KV with a 7-day
 expiry. `weights` fetched through it with the R2 presigned GET as each file's fallback
-(`Item::fallback`, which stays in the crate). The owner dropped the approach on 2026-12-16 for a
-RunPod serverless Redis cache. The Worker, the KV namespace and the signing key are deleted.
+(`Item::fallback`, which stays in the crate). The owner parked the approach on 2026-12-16 to try a
+RunPod serverless Redis cache first, and may come back to it. The deployed Worker, the KV namespace
+and the signing key are deleted; the code and its tests are kept here.
+
+To bring it back: copy `worker.js`, `worker.test.mjs`, `package.json`, `wrangler.toml` into
+`cache/` (`plan.py` into `scripts/cache/`), `node --test cache/worker.test.mjs`, create a KV
+namespace and put its id in `wrangler.toml`, `wrangler secret put SIGN_KEY`, `wrangler deploy`.
 
 ## Runs
 
@@ -58,6 +63,6 @@ Limits: one data centre, one pod per pass, R2's rate moved within passes (8-34 s
 
 ## Files
 
-`worker.js`, `wrangler.toml` (namespace id removed), `plan.py` (signs cache URLs, presigns
+`worker.js`, `worker.test.mjs` + `package.json` (`node --test worker.test.mjs`), `wrangler.toml` (namespace id removed), `plan.py` (signs cache URLs, presigns
 fallbacks), `driver-pass{1..4}.py`, `start.sh`, `results-pass{1..4}.jsonl`, `log-pass{1..4}.txt`.
 URLs are scrubbed.
