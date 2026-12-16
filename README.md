@@ -48,8 +48,8 @@ cargo install --git https://github.com/zaitrarrio/weights-rs weights-cli
 ```
 
 ```bash
-weights get URL_OR_PATH DEST [--size N] [--sha256 HEX]
-weights plan PLAN [--root DIR]          # lines: SOURCE [SIZE] DEST [sha256=HEX]; "-" reads stdin
+weights get URL_OR_PATH DEST [--size N] [--sha256 HEX] [--fallback URL_OR_PATH]
+weights plan PLAN [--root DIR]          # lines: SOURCE [SIZE] DEST [sha256=HEX] [fallback=SOURCE]; "-" reads stdin
 weights copy PATH... --from ROOT --to DIR
 ```
 
@@ -60,6 +60,12 @@ A plan line is `SOURCE DEST` or `SOURCE SIZE DEST`, optionally followed by
 https://r2.example/w/model.safetensors?X-Amz-Signature=… 26843545600 w/model.safetensors sha256=9f86d0…
 /runpod-volume/w/config.json w/config.json
 ```
+
+`fallback=SOURCE` names a second source of the same bytes (e.g. the R2 GET
+behind the KV cache below). When the transfer fails (a range out of retries,
+a probe, a SHA-256 mismatch), files not yet complete that have one are
+fetched again from it, keeping the ranges already recorded. The first source
+then gets 3 attempts per range, not `--retries`.
 
 Options for every subcommand:
 - `-j` concurrent ranges (32);
@@ -92,6 +98,32 @@ Releases carry the binary for x86_64 and aarch64 Linux (static musl) and aarch64
 scripts download. Versions and release notes come from Conventional Commit PR titles
 (`feat:`, `fix:`, `perf:`, `!` for breaking) through semantic-release.
 
+## KV cache (`cache/`)
+
+`cache/worker.js` is a Cloudflare Worker in front of `fv-weights`. It serves
+`GET /o/<key>?exp=…&sig=…` with ranges. `sig` is an HMAC of the key and the
+expiry under the Worker's `SIGN_KEY`, so a URL is its own authorization, like
+a presigned one, and boxes hold no key.
+
+The object is served in 16 MiB pieces keyed by its etag. Each piece is read
+from KV when it is there. A missing piece is read from R2 for the response,
+then written to KV (7-day expiry), so the next reader gets it from KV.
+`x-weights-cache: <pieces from KV>/<pieces>` says which.
+
+`scripts/cache/plan.py PREFIX…` writes plans for every key under the
+prefixes, each with the cache's signed GET and the R2 presigned GET as its
+fallback. It needs `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
+`WEIGHTS_CACHE_URL` and `WEIGHTS_CACHE_SIGN_KEY`, and runs where the keys
+live, never on a box:
+- `--json` writes the `trees` plan (`{"key": {"url": …, "fallback": …}}`);
+- `--lines` writes `weights plan` lines.
+
+The crate's SHA-256 check covers the cache: a wrong piece fails the hash, and
+the file is fetched again from R2.
+
+Deploy: `cd cache && npx wrangler@4 deploy` (bindings in `wrangler.toml`),
+`npx wrangler@4 secret put SIGN_KEY`. Tests: `node --test cache/*.test.mjs`.
+
 ## Library
 
 ```rust
@@ -118,6 +150,8 @@ weights::fetch(&[item], &opts)?;
   does not allow a HEAD.
 - **Verification:** `Item::sha256`; a destination already at its size is
   skipped without hashing.
+- **Fallbacks:** `Item::fallback` (`with_fallback`); `Stats::fallbacks` counts
+  the files fetched again from theirs, and `Event::Fallback` reports each.
 - **Headers:** `Options::headers` (`Headers::add` / `add_line`); `Debug`
   prints the names only.
 - **Progress and cancel:** `Options::on_event` gets an `Event` per recorded

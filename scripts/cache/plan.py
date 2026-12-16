@@ -41,10 +41,17 @@ def s3(account):
     )
 
 
-def cache_url(base, key, exp, secret):
-    """The Worker's signed GET: HMAC-SHA256(secret, "GET\\n<key>\\n<exp>") (worker.js `sign`)."""
-    sig = hmac.new(secret.encode(), f"GET\n{key}\n{exp}".encode(), hashlib.sha256).hexdigest()
-    return f"{base.rstrip('/')}/o/{urllib.parse.quote(key, safe='/')}?exp={exp}&sig={sig}"
+def cache_url(base, key, exp, secret, size=None, etag=None):
+    """The Worker's signed GET (worker.js `sign`): HMAC-SHA256(secret,
+    "GET\\n<key>\\n<exp>\\n<size>\\n<etag>"), which names the object's version so the
+    Worker reads no head; without size and etag, "GET\\n<key>\\n<exp>"."""
+    path = f"{base.rstrip('/')}/o/{urllib.parse.quote(key, safe='/')}"
+    if size is None:
+        sig = hmac.new(secret.encode(), f"GET\n{key}\n{exp}".encode(), hashlib.sha256).hexdigest()
+        return f"{path}?exp={exp}&sig={sig}"
+    msg = f"GET\n{key}\n{exp}\n{size}\n{etag}"
+    sig = hmac.new(secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
+    return f"{path}?exp={exp}&size={size}&etag={urllib.parse.quote(etag, safe='')}&sig={sig}"
 
 
 def wpriv(path, text):
@@ -77,7 +84,7 @@ def main():
             for o in page.get("Contents", []):
                 k, size = o["Key"], o["Size"]
                 r2 = c.generate_presigned_url("get_object", Params={"Bucket": a.bucket, "Key": k}, ExpiresIn=ttl)
-                url = cache_url(base, k, exp, secret)
+                url = cache_url(base, k, exp, secret, size, o["ETag"].strip('"'))
                 plan[k] = {"url": url, "fallback": r2}
                 dest = os.path.join(a.root, k[len(prefix):].lstrip("/") or os.path.basename(k))
                 lines.append(f"{url} {size} {dest} fallback={r2}")

@@ -1,15 +1,17 @@
 // weights-cache: a read-through Cloudflare KV cache in front of an R2 bucket.
 //
-//   GET /o/<key>?exp=<unix seconds>&sig=<hex>     [Range: bytes=a-b]
+//   GET /o/<key>?exp=<unix s>&size=<bytes>&etag=<etag>&sig=<hex>   [Range: bytes=a-b]
 //
-// `sig` is HMAC-SHA256(SIGN_KEY, "GET\n<key>\n<exp>") in hex (`sign` below,
-// `scripts/cache/plan.py`): a signed URL is its own authorization, like an R2
-// presigned GET, so boxes hold no key. The object is served in CHUNK-byte
+// `sig` is HMAC-SHA256(SIGN_KEY, "GET\n<key>\n<exp>\n<size>\n<etag>") in hex
+// (`sign` below, `scripts/cache/plan.py`): a signed URL is its own
+// authorization, like an R2 presigned GET, so boxes hold no key, and it names
+// the object's version, so the Worker reads no head. Without `size` / `etag`
+// the signature covers "GET\n<key>\n<exp>" and the Worker heads the object. The object is served in CHUNK-byte
 // pieces: each piece comes from KV when it is there; a missing piece is read
 // from R2 for this response and written to KV after it (`ctx.waitUntil`,
 // expiring after TTL_S), so the next reader of that piece gets it from KV.
 // Pieces are keyed by the object's key and etag: a changed object never mixes
-// with an older one's pieces. `x-weights-cache: <pieces from KV>/<pieces>`.
+// with an older one's pieces. Each response logs `cache <from KV>/<pieces>`.
 //
 // Bindings: BUCKET (R2), CACHE (KV), secret SIGN_KEY; vars CHUNK_MIB (16; KV
 // values are capped at 25 MiB), TTL_DAYS (7).
@@ -26,9 +28,11 @@ async function hmacKey(secret) {
   ]);
 }
 
-/// The signature of a GET of `key` until `exp` (unix seconds).
-export async function sign(secret, key, exp) {
-  return hex(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(`GET\n${key}\n${exp}`)));
+/// The signature of a GET of `key` until `exp` (unix seconds); with
+/// `{size, etag}`, of that version of the object.
+export async function sign(secret, key, exp, obj = null) {
+  const msg = obj ? `GET\n${key}\n${exp}\n${obj.size}\n${obj.etag}` : `GET\n${key}\n${exp}`;
+  return hex(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(msg)));
 }
 
 function eq(a, b) {
@@ -119,13 +123,17 @@ export default {
     const u = new URL(req.url);
     if (!u.pathname.startsWith("/o/")) return new Response("not found", { status: 404 });
     const key = decodeURIComponent(u.pathname.slice(3));
-    const exp = u.searchParams.get("exp") || "";
-    const sig = u.searchParams.get("sig") || "";
+    const q = (k) => u.searchParams.get(k) || "";
+    const [exp, sig, qsize, qetag] = [q("exp"), q("sig"), q("size"), q("etag")];
     if (!/^\d+$/.test(exp) || Number(exp) < Date.now() / 1000) return new Response("expired", { status: 403 });
-    if (!env.SIGN_KEY || !eq(sig, await sign(env.SIGN_KEY, key, exp)))
+    // With `size` and `etag` signed into the URL (plan.py) the Worker reads
+    // no head from R2: the object's identity comes with the request.
+    const signed = qsize || qetag ? { size: qsize, etag: qetag } : null;
+    if (signed && !/^\d+$/.test(qsize)) return new Response("bad size", { status: 403 });
+    if (!env.SIGN_KEY || !eq(sig, await sign(env.SIGN_KEY, key, exp, signed)))
       return new Response("bad signature", { status: 403 });
 
-    const h = await head(env, key);
+    const h = signed ? { size: Number(qsize), etag: qetag } : await head(env, key);
     if (!h) return new Response("missing", { status: 404 });
     const size = h.size;
     const range = parseRange(req.headers.get("range"), size);
@@ -147,27 +155,27 @@ export default {
     const ttl = Number(env.TTL_DAYS || 7) * 86400;
     const first = Math.floor(a / chunk);
     const last = Math.floor(b / chunk);
-    // Every piece's KV lookup at once; R2 is read only for the misses.
-    const pieces = await Promise.all(
-      Array.from({ length: last - first + 1 }, async (_, j) => {
-        const i = first + j;
-        const off = i * chunk;
-        const plen = Math.min(chunk, size - off);
+    // Every piece's KV lookup starts now; the response starts as soon as the
+    // first piece is found (or missed), and a missing piece is read from R2
+    // and written to KV after it.
+    const pieces = Array.from({ length: last - first + 1 }, (_, j) => {
+      const i = first + j;
+      const off = i * chunk;
+      const plen = Math.min(chunk, size - off);
+      const hit = (async () => {
         const kvKey = await pieceKey(key, h.etag, i);
-        let hit = null;
         try {
           const r = await env.CACHE.getWithMetadata(kvKey, { type: "stream", cacheTtl: 3600 });
-          if (r.value && r.metadata && r.metadata.len === plen) hit = r.value;
-          else if (r.value) r.value.cancel().catch(() => {});
+          if (r.value && r.metadata && r.metadata.len === plen) return r.value;
+          if (r.value) r.value.cancel().catch(() => {});
         } catch (e) {
           console.log(`kv ${kvKey}: ${e}`);
         }
-        return { i, off, plen, kvKey, hit };
-      }),
-    );
-    const hits = pieces.filter((p) => p.hit).length;
-    headers["x-weights-cache"] = `${hits}/${pieces.length}`;
-    for (const p of pieces) if (!p.hit) ctx.waitUntil(fill(env, key, h.etag, p.kvKey, p.off, p.plen, ttl));
+        ctx.waitUntil(fill(env, key, h.etag, kvKey, off, plen, ttl));
+        return null;
+      })();
+      return { off, plen, hit };
+    });
 
     const { readable, writable } = new FixedLengthStream(len);
     // A whole stream goes through the runtime's pipe (no JS per byte); only
@@ -183,13 +191,16 @@ export default {
     };
     ctx.waitUntil(
       (async () => {
+        let hits = 0;
         try {
           for (const p of pieces) {
             const s = Math.max(a, p.off); // first byte of this piece to send
             const e = Math.min(b, p.off + p.plen - 1); // last
-            if (p.hit) {
-              if (s === p.off && e === p.off + p.plen - 1) await whole(p.hit);
-              else await slice(p.hit, s - p.off, e - s + 1);
+            const hit = await p.hit;
+            if (hit) {
+              hits++;
+              if (s === p.off && e === p.off + p.plen - 1) await whole(hit);
+              else await slice(hit, s - p.off, e - s + 1);
             } else {
               const o = await env.BUCKET.get(key, {
                 range: { offset: s, length: e - s + 1 },
@@ -202,9 +213,10 @@ export default {
           await writable.close();
         } catch (e) {
           console.log(`serve ${key}: ${e}`);
-          for (const p of pieces) if (p.hit) p.hit.cancel().catch(() => {});
+          for (const p of pieces) p.hit.then((h) => h && h.cancel().catch(() => {}));
           await writable.abort(e).catch(() => {});
         }
+        console.log(`cache ${hits}/${pieces.length} ${key} ${a}-${b}`);
       })(),
     );
     return new Response(readable, { status, headers });

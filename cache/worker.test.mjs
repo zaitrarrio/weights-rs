@@ -29,11 +29,13 @@ function env(objects, { chunkMib = 1 } = {}) {
     kv,
     calls,
     env: {
+      calls,
       SIGN_KEY: "k".repeat(32),
       CHUNK_MIB: String(chunkMib),
       TTL_DAYS: "7",
       BUCKET: {
         async head(k) {
+          calls.head = (calls.head || 0) + 1;
           const o = objects[k];
           return o ? { size: o.length, etag: `e-${o.length}` } : null;
         },
@@ -60,16 +62,19 @@ function env(objects, { chunkMib = 1 } = {}) {
   };
 }
 
-async function get(e, key, range, { exp = Math.floor(Date.now() / 1000) + 3600, sig } = {}) {
-  sig ??= await sign(e.SIGN_KEY, key, exp);
+async function get(e, key, range, { exp = Math.floor(Date.now() / 1000) + 3600, sig, obj } = {}) {
+  sig ??= await sign(e.SIGN_KEY, key, exp, obj);
   const waits = [];
   const ctx = { waitUntil: (p) => waits.push(p) };
-  const url = `https://cache.test/o/${encodeURIComponent(key)}?exp=${exp}&sig=${sig}`;
+  const v = obj ? `&size=${obj.size}&etag=${encodeURIComponent(obj.etag)}` : "";
+  const url = `https://cache.test/o/${encodeURIComponent(key)}?exp=${exp}${v}&sig=${sig}`;
   const headers = range ? { range } : {};
   const r = await worker.fetch(new Request(url, { headers }), e, ctx);
+  const r2 = e.calls.r2get;
   const body = r.body ? new Uint8Array(await new Response(r.body).arrayBuffer()) : new Uint8Array();
-  await Promise.all(waits);
-  return { r, body };
+  // Settle the fills too (they may add more).
+  for (let n = 0; n < waits.length; n++) await waits[n];
+  return { r, body, r2reads: e.calls.r2get - r2 };
 }
 
 const object = (n) => {
@@ -86,15 +91,14 @@ test("a range is served from R2, then from KV, byte for byte", async () => {
   const cold = await get(e, "weights/t/r/a.bin", `bytes=${a}-${b}`);
   assert.equal(cold.r.status, 206);
   assert.equal(cold.r.headers.get("content-range"), `bytes ${a}-${b}/${obj.length}`);
-  assert.equal(cold.r.headers.get("x-weights-cache"), "0/4");
+  assert.equal(cold.r2reads, 8, "four pieces served from R2, four filled");
   assert.deepEqual(cold.body, obj.subarray(a, b + 1));
   assert.equal(kv.size, 4, "every piece the range touched is filled");
   for (const v of kv.values()) assert.equal(v.ttl, 7 * 86400);
-  const r2 = calls.r2get;
   const warm = await get(e, "weights/t/r/a.bin", `bytes=${a}-${b}`);
-  assert.equal(warm.r.headers.get("x-weights-cache"), "4/4");
   assert.deepEqual(warm.body, obj.subarray(a, b + 1));
-  assert.equal(calls.r2get, r2, "a warm range reads nothing from R2");
+  assert.equal(warm.r2reads, 0, "a warm range reads nothing from R2");
+  void calls;
 });
 
 test("the whole object, the last piece short, and the probe", async () => {
@@ -104,7 +108,7 @@ test("the whole object, the last piece short, and the probe", async () => {
   assert.equal(all.r.status, 200);
   assert.deepEqual(all.body, obj);
   const again = await get(e, "w");
-  assert.equal(again.r.headers.get("x-weights-cache"), "3/3");
+  assert.equal(again.r2reads, 0);
   assert.deepEqual(again.body, obj);
   const probe = await get(e, "w", "bytes=0-0");
   assert.equal(probe.r.status, 206);
@@ -121,7 +125,7 @@ test("a piece in KV with the wrong length is read from R2 and written again", as
   const k = [...kv.keys()].find((k) => kv.get(k).bytes.length === MIB);
   kv.set(k, { bytes: new Uint8Array(5), meta: { len: 5 } });
   const r = await get(e, "v");
-  assert.equal(r.r.headers.get("x-weights-cache"), "1/2");
+  assert.equal(r.r2reads, 2, "the bad piece is read from R2 and filled again");
   assert.deepEqual(r.body, obj);
   assert.equal(kv.get(k).bytes.length, MIB);
 });
@@ -132,7 +136,7 @@ test("a changed object never reads the older one's pieces", async () => {
   await get(e, "u");
   objects.u = new Uint8Array(MIB + 3).fill(7); // same key, a new etag
   const r = await get(e, "u");
-  assert.equal(r.r.headers.get("x-weights-cache"), "0/2");
+  assert.equal(r.r2reads, 4, "nothing of the old object's pieces");
   assert.deepEqual(r.body, objects.u);
 });
 
@@ -175,4 +179,29 @@ test("the signature matches scripts/cache/plan.py's", async () => {
     waitUntil() {},
   });
   assert.equal(r.status, 200);
+});
+
+test("a URL that signs the object's size and etag reads no head", async () => {
+  const obj = object(MIB + 77);
+  const { env: e, calls } = env({ s: obj });
+  const v = { size: obj.length, etag: `e-${obj.length}` };
+  const cold = await get(e, "s", "bytes=10-1048700", { obj: v });
+  assert.equal(cold.r.status, 206);
+  assert.deepEqual(cold.body, obj.subarray(10, 1048701));
+  const warm = await get(e, "s", null, { obj: v });
+  assert.deepEqual(warm.body, obj);
+  assert.equal(warm.r2reads, 0);
+  assert.equal(calls.head || 0, 0);
+  // Another size or etag than the one signed is refused.
+  const exp = Math.floor(Date.now() / 1000) + 60;
+  const sig = await sign(e.SIGN_KEY, "s", exp, v);
+  const r = await worker.fetch(new Request(`https://c/o/s?exp=${exp}&size=5&etag=${v.etag}&sig=${sig}`), e, {
+    waitUntil() {},
+  });
+  assert.equal(r.status, 403);
+  // An etag that is not R2's: the misses fail rather than mixing objects.
+  const stale = { size: obj.length, etag: "old" };
+  const { env: e2 } = env({ s: obj });
+  const bad = await get(e2, "s", "bytes=0-9", { obj: stale }).catch((err) => err);
+  assert.ok(bad instanceof Error || bad.body.length < 10);
 });
