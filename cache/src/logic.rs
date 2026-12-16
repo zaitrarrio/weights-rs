@@ -134,11 +134,6 @@ pub fn object_id(key: &str, etag: &str) -> String {
     hex::encode(Sha256::digest(format!("{key}\n{etag}").as_bytes()))
 }
 
-/// Piece `i`'s KV key (`c/<object id>/<i>`, the JS Worker's keys).
-pub fn kv_key(object: &str, i: u64) -> String {
-    format!("c/{object}/{i}")
-}
-
 /// The Durable Object shard that holds piece `i` of `object`, of `shards`:
 /// pieces of one file spread over every shard, so a file's ranges are
 /// served by many objects at once.
@@ -246,7 +241,6 @@ mod tests {
     fn keys_and_shards() {
         let o = object_id("weights/a", "e1");
         assert_ne!(o, object_id("weights/a", "e2"));
-        assert_eq!(kv_key(&o, 3), format!("c/{o}/3"));
         let mut seen = std::collections::BTreeSet::new();
         for i in 0..400 {
             let s = shard(&o, i, 64);

@@ -51,20 +51,22 @@ State and invariants only.
   again from it, once, keeping their recorded ranges; the first source then
   gets 3 attempts per range. For a cache with R2 behind it.
 - The cache Worker (`cache/`, Rust on workers-rs, its own crate outside the
-  workspace; `scripts/cache/plan.py` signs its URLs with the R2 presigned GET
-  as each file's fallback): HMAC-signed URLs naming the object's version (no
-  keys on boxes), 16 MiB pieces keyed by key + etag, bytes only in the JS
-  heap (wasm memory never shrinks and an isolate has 128 MB). `store=kv`
-  (KV, at most `FILLS` writes per isolate), `do` (`SHARDS` SQLite Durable
-  Objects by piece hash, 1 MiB rows, a piece whole only once marked; the
-  shard reads R2 on a miss and stores what it forwards), `r2` (no store).
-  `cargo test` (pure parts) and `node e2e.mjs` (wrangler dev, local R2 / KV
-  / DOs: every range again from the store alone after R2 loses the object).
-  Measured (`docs/runs/2026-12-16-runpod-weights-cache-rust-do`, RTX 4090
-  EU-RO-1, `-j 64`): the shards ~95% filled after one read, then 6 GB in
-  4.7-5.7 s against R2's 11.2-13.6, 10 GB in 6.2-6.9 against 7.8-8.6; the
-  first read ~2× R2; KV still 52-63% filled after five reads; the Worker
-  without a store = R2 direct. Shards have no eviction yet. The JS KV
+  workspace; deployed as `weights-cache`; `scripts/cache/plan.py` signs its
+  URLs with the R2 presigned GET as each file's fallback): HMAC-signed URLs
+  naming the object's version (no keys on boxes), 16 MiB pieces keyed by
+  key + etag, bytes only in the JS heap (wasm memory never shrinks and an
+  isolate has 128 MB). The store is `SHARDS` (64) SQLite Durable Objects by
+  piece hash (`store=do`, the default): 1 MiB rows, a piece whole only once
+  marked, the shard reads R2 on a miss and stores what it forwards;
+  `store=r2` passes R2 through, nothing stored. `cargo test` (pure parts)
+  and `node e2e.mjs` (wrangler dev, local R2 / DOs: every range again from
+  the shards alone after R2 loses the object). Measured
+  (`docs/runs/2026-12-16-runpod-weights-cache-rust-do`, RTX 4090 EU-RO-1,
+  `-j 64`): the shards ~95% filled after one read, then 6 GB in 4.7-5.7 s
+  against R2's 11.2-13.6, 10 GB in 6.2-6.9 against 7.8-8.6; the first read
+  ~2× R2; the Worker without a store = R2 direct. A KV store (owner
+  decision 2026-12-16: dropped, the shards kept) filled 52-63% after five
+  reads (2 writes per isolate). Shards have no eviction yet. The JS KV
   Worker before it: `docs/runs/2026-12-16-runpod-weights-kv-cache`.
 - Optional SHA-256 per item (`Item::sha256`, plan token `sha256=<64 hex>`
   after `SOURCE [SIZE] DEST`): the file is hashed after its last range and

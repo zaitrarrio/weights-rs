@@ -1,7 +1,7 @@
 //! weights-cache: a read-through cache in front of an R2 bucket, in Rust
 //! (the JS Worker it replaces: `docs/runs/2026-12-16-runpod-weights-kv-cache`).
 //!
-//!   GET /o/<key>?exp=<unix s>&size=<bytes>&etag=<etag>&sig=<hex>[&store=kv|do|r2]   [Range: bytes=a-b]
+//!   GET /o/<key>?exp=<unix s>&size=<bytes>&etag=<etag>&sig=<hex>[&store=do|r2]   [Range: bytes=a-b]
 //!
 //! `sig` is HMAC-SHA256(SIGN_KEY, "GET\n<key>\n<exp>\n<size>\n<etag>") in hex
 //! (`logic::sign`, `scripts/cache/plan.py`): a signed URL is its own
@@ -12,14 +12,16 @@
 //! The object is served in CHUNK_MIB pieces, keyed by its key and etag (a
 //! replaced object never serves an older one's pieces), from one of:
 //!
-//! - `kv` (default): Workers KV, a piece a value. A missing piece is read
-//!   from R2 for this response and written to KV after it (`waitUntil`,
-//!   expiring after TTL_DAYS, at most FILLS writes in flight per isolate).
-//! - `do`: SHARDS SQLite Durable Objects (`shard::Shard`), a piece on the
+//! - `do` (default): SHARDS SQLite Durable Objects (`shard::Shard`), a piece on the
 //!   shard its hash names, so one file's pieces spread over every shard. The
 //!   shard reads a missing piece from R2 itself, forwards and stores it.
 //! - `r2`: the range straight from R2 through the Worker, nothing stored
 //!   (`kv=0` too; for measurements).
+//!
+//! A KV store came first and filled too slowly: at most 2 writes in flight
+//! per isolate kept it under 128 MB, and it held 52-63% of a file after five
+//! reads where the shards held ~95% after one
+//! (`docs/runs/2026-12-16-runpod-weights-cache-rust-do`).
 //!
 //! The store is not signed: it picks where the cache keeps the bytes, never
 //! which bytes. Each response logs `cache <store> <from the store>/<pieces>`.
@@ -28,22 +30,14 @@ mod js;
 pub mod logic;
 mod shard;
 
-use std::cell::RefCell;
-use std::collections::HashSet;
-
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{ReadableStream, WritableStream};
 use worker::{Context, Env, Headers, Method, Request, Response, Result, event};
 
-use js::{Bucket, FixedLength, Kv, Res};
+use js::{Bucket, FixedLength, Res};
 use logic::{Piece, Range};
 
 pub use shard::Shard;
-
-thread_local! {
-    /// Pieces this isolate is writing to KV (one writer per piece).
-    static FILLING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-}
 
 fn var(env: &Env, name: &str, default: u64) -> u64 {
     env.var(name)
@@ -54,7 +48,6 @@ fn var(env: &Env, name: &str, default: u64) -> u64 {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Store {
-    Kv,
     Do,
     R2,
 }
@@ -99,10 +92,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     }
     let store = match q("store").as_str() {
         _ if q("kv") == "0" => Store::R2,
-        "" | "kv" => Store::Kv,
-        "do" => Store::Do,
+        "" | "do" => Store::Do,
         "r2" => Store::R2,
-        _ => return Response::error("store: kv, do or r2", 400),
+        _ => return Response::error("store: do or r2", 400),
     };
 
     let bucket: Bucket = js::get(env.as_ref(), "BUCKET").unchecked_into();
@@ -168,10 +160,8 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let out = FixedLength::new(len as f64);
     let readable = out.readable();
     let writable = out.writable();
-    let ctx = std::rc::Rc::new(ctx);
-    let c2 = ctx.clone();
     ctx.wait_until(async move {
-        let (hits, r) = job.serve(&c2, &writable).await;
+        let (hits, r) = job.serve(&writable).await;
         match r {
             Ok(()) => {
                 let _ = js::wait(writable.close()).await;
@@ -182,7 +172,6 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             }
         }
         let name = match job.store {
-            Store::Kv => "kv",
             Store::Do => "do",
             Store::R2 => "r2",
         };
@@ -207,11 +196,9 @@ struct Job {
     env: Env,
 }
 
-/// A piece's bytes on their way: a stream of the whole piece (a KV hit), of
-/// just the range's part of it (a shard's answer; whether the shard had it),
-/// or neither (read it from R2).
+/// A piece's bytes on their way: the range's part of it from its shard
+/// (and whether the shard had it stored), or nothing (read it from R2).
 enum Got {
-    Whole(ReadableStream),
     Part(ReadableStream, bool),
     Miss,
 }
@@ -220,25 +207,17 @@ impl Job {
     /// Every piece into `w` in order, one lookup ahead of the piece being
     /// sent (never more: an open stream holds its bytes, and an isolate has
     /// 128 MB for every response it serves). Returns the pieces the store had.
-    async fn serve(&self, ctx: &Context, w: &WritableStream) -> (usize, Res<()>) {
+    async fn serve(&self, w: &WritableStream) -> (usize, Res<()>) {
         let mut hits = 0;
-        let mut next = Some(Box::pin(self.lookup(ctx, 0)));
+        let mut next = Some(Box::pin(self.lookup(0)));
         for n in 0..self.pieces.len() {
             let got = next.take().unwrap().await;
             if n + 1 < self.pieces.len() {
-                next = Some(Box::pin(self.lookup(ctx, n + 1)));
+                next = Some(Box::pin(self.lookup(n + 1)));
             }
             let p = self.pieces[n];
             let r = async {
                 match got? {
-                    Got::Whole(s) => {
-                        hits += 1;
-                        if p.whole() {
-                            js::pipe_whole(&s, w).await
-                        } else {
-                            js::pipe_slice(&s, p.skip, p.take, w).await
-                        }
-                    }
                     Got::Part(s, hit) => {
                         hits += usize::from(hit);
                         js::pipe_whole(&s, w).await
@@ -255,7 +234,7 @@ impl Job {
             .await;
             if let Err(e) = r {
                 if let Some(f) = next.take()
-                    && let Ok(Got::Whole(s) | Got::Part(s, _)) = f.await
+                    && let Ok(Got::Part(s, _)) = f.await
                 {
                     let _ = s.cancel();
                 }
@@ -265,20 +244,9 @@ impl Job {
         (hits, Ok(()))
     }
 
-    async fn lookup(&self, ctx: &Context, n: usize) -> Res<Got> {
+    async fn lookup(&self, n: usize) -> Res<Got> {
         let p = self.pieces[n];
         match self.store {
-            Store::Kv => {
-                let kv: Kv = js::get(self.env.as_ref(), "CACHE").unchecked_into();
-                let kk = logic::kv_key(&self.object, p.index);
-                match kv.piece(&kk, p.len).await {
-                    Ok(Some(s)) => return Ok(Got::Whole(s)),
-                    Ok(None) => {}
-                    Err(e) => worker::console_log!("kv {kk}: {e:?}"),
-                }
-                self.fill_later(ctx, kv, kk, p);
-                Ok(Got::Miss)
-            }
             Store::Do => {
                 let shards = var(&self.env, "SHARDS", 64);
                 let s = logic::shard(&self.object, p.index, shards);
@@ -312,39 +280,6 @@ impl Job {
             }
             Store::R2 => Ok(Got::Miss),
         }
-    }
-
-    /// Write piece `p` to KV from R2 after this response, unless this isolate
-    /// is writing it or FILLS other pieces already (each write holds its
-    /// piece in memory until stored; a piece skipped now is filled by a later
-    /// read).
-    fn fill_later(&self, ctx: &Context, kv: Kv, kk: String, p: Piece) {
-        let fills = var(&self.env, "FILLS", 2) as usize;
-        let start = FILLING.with(|f| {
-            let mut f = f.borrow_mut();
-            if f.contains(&kk) || f.len() >= fills {
-                return false;
-            }
-            f.insert(kk.clone());
-            true
-        });
-        if !start {
-            return;
-        }
-        let ttl = var(&self.env, "TTL_DAYS", 7) * 86400;
-        let bucket: Bucket = js::get(self.env.as_ref(), "BUCKET").unchecked_into();
-        let (key, etag) = (self.key.clone(), self.etag.clone());
-        ctx.wait_until(async move {
-            let r = async {
-                let s = bucket.stream(&key, &etag, p.off, p.len).await?;
-                kv.put(&kk, &s.into(), p.len, ttl).await
-            }
-            .await;
-            if let Err(e) = r {
-                worker::console_log!("fill {kk}: {e:?}");
-            }
-            FILLING.with(|f| f.borrow_mut().remove(&kk));
-        });
     }
 }
 

@@ -85,12 +85,14 @@ None reached a file. The tail recorded:
 - Limits of this run: one pod, one data centre, two files, and the hit counts from a sampled
   tail.
 
-## Deleted
+## Afterwards
 
-On the owner's request (2026-12-16, after the run), the deployed Worker `weights-cache` was
-deleted, and with it the `Shard` Durable Object namespace and the ~16 GB in it. The KV
-namespace and the signing key were deleted too. The code stays in `cache/`, and the
-README's deploy steps bring it back.
+- On the owner's request, the deployed Worker was deleted, and with it the `Shard` namespace
+  and the ~16 GB in it. The KV namespace and the signing key were deleted too.
+- The owner then chose to keep the Durable Object cache and drop KV. The KV store left the
+  Worker (`store=do` is now the default; `kv` is refused).
+- The Worker was redeployed with the shards only and a new signing key. Its shards start
+  empty.
 
 ## Files
 

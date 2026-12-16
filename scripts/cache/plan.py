@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """A weights plan through the cache Worker (`cache/`), with R2 behind it.
 
-  plan.py PREFIX... [--bucket fv-weights] [--hours 12] [--store kv|do|r2] [--json OUT.json] [--lines OUT.plan --root DIR]
+  plan.py PREFIX... [--bucket fv-weights] [--hours 12] [--store do|r2] [--json OUT.json] [--lines OUT.plan --root DIR]
 
 Lists every R2 key under each PREFIX (e.g. `weights/longlive-rs/564d3ef-20261206/`)
 and writes, for each, the cache's signed GET and the R2 presigned GET as its
-fallback. `--store` picks where the Worker keeps the pieces (KV, the sharded
-Durable Objects, or nowhere: R2 through the Worker); it is not signed.
+fallback. `--store` picks where the Worker keeps the pieces (the sharded Durable
+Objects, or nowhere: R2 through the Worker); it is not signed.
 
 
 - `--json`: the `trees` plan, `{"key": {"url": CACHE, "fallback": R2}}`
@@ -70,7 +70,7 @@ def main():
     ap.add_argument("--json")
     ap.add_argument("--lines")
     ap.add_argument("--root", default=".")
-    ap.add_argument("--store", choices=["kv", "do", "r2"], default="kv")
+    ap.add_argument("--store", choices=["do", "r2"], default="do")
     a = ap.parse_args()
     if not (a.json or a.lines):
         sys.exit("plan.py: give --json and/or --lines")

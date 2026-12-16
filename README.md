@@ -141,17 +141,16 @@ weights::fetch(&[item], &opts)?;
 
 A Cloudflare Worker in Rust (workers-rs) that serves R2 objects through a
 cache, for `weights` to read with the R2 presigned GET as each file's
-fallback. `scripts/cache/plan.py PREFIX… --store kv|do|r2 --lines OUT` writes
-the plan (signed Worker URLs, presigned fallbacks; credentials stay off the
-box). Each URL is HMAC-signed and names the object's version. The Worker
-serves 16 MiB pieces from Workers KV (`store=kv`), from 64 SQLite Durable
-Objects sharded by piece (`store=do`), or straight from R2 (`store=r2`).
-Measurements: `docs/runs/2026-12-16-runpod-weights-cache-rust-do`.
+fallback. `scripts/cache/plan.py PREFIX… --lines OUT` writes the plan
+(signed Worker URLs, presigned fallbacks; credentials stay off the box).
+Each URL is HMAC-signed and names the object's version. The Worker serves
+16 MiB pieces from 64 SQLite Durable Objects sharded by piece (`store=do`,
+the default), or straight from R2 (`store=r2`). Measurements:
+`docs/runs/2026-12-16-runpod-weights-cache-rust-do`.
 
 ```
 cd cache
 cargo test                      # signatures, ranges, pieces, shards
-worker-build --release && node e2e.mjs   # wrangler dev with local R2 / KV / DOs
-npx wrangler@4 kv namespace create weights-cache   # put its id in wrangler.toml
+worker-build --release && node e2e.mjs   # wrangler dev with local R2 / DOs
 npx wrangler@4 secret put SIGN_KEY && npx wrangler@4 deploy
 ```

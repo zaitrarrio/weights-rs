@@ -1,4 +1,4 @@
-//! Raw bindings to KV, R2, SQLite storage and streams. Every byte of an
+//! Raw bindings to R2, SQLite storage and streams. Every byte of an
 //! object stays in the JS heap (streams, `Uint8Array` views): copying pieces
 //! into wasm memory, which never shrinks, would spend the isolate's 128 MB.
 
@@ -6,20 +6,10 @@ use js_sys::{Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{
-    ReadableStream, ReadableStreamDefaultReader, WritableStream, WritableStreamDefaultWriter,
-};
+use web_sys::{ReadableStream, WritableStream, WritableStreamDefaultWriter};
 
 #[wasm_bindgen]
 extern "C" {
-    /// A KV namespace binding.
-    #[wasm_bindgen(extends = Object)]
-    pub type Kv;
-    #[wasm_bindgen(method, js_name = getWithMetadata)]
-    fn get_with_metadata(this: &Kv, key: &str, opts: &JsValue) -> Promise;
-    #[wasm_bindgen(method, js_name = put)]
-    fn put_js(this: &Kv, key: &str, value: &JsValue, opts: &JsValue) -> Promise;
-
     /// An R2 bucket binding.
     #[wasm_bindgen(extends = Object)]
     pub type Bucket;
@@ -79,35 +69,6 @@ pub async fn wait(p: Promise) -> Res<JsValue> {
     JsFuture::from(p).await
 }
 
-impl Kv {
-    /// The piece stored under `key` as a stream, when its metadata says it
-    /// holds `len` bytes (a write cut short never serves).
-    pub async fn piece(&self, key: &str, len: u64) -> Res<Option<ReadableStream>> {
-        let opts = obj(&[("type", "stream".into()), ("cacheTtl", 3600.into())]);
-        let r = wait(self.get_with_metadata(key, &opts)).await?;
-        let value = get(&r, "value");
-        if value.is_null() || value.is_undefined() {
-            return Ok(None);
-        }
-        let s: ReadableStream = value.unchecked_into();
-        let meta_len = get(&get(&r, "metadata"), "len").as_f64();
-        if meta_len == Some(len as f64) {
-            Ok(Some(s))
-        } else {
-            let _ = s.cancel();
-            Ok(None)
-        }
-    }
-
-    pub async fn put(&self, key: &str, body: &JsValue, len: u64, ttl_s: u64) -> Res<()> {
-        let opts = obj(&[
-            ("expirationTtl", (ttl_s as f64).into()),
-            ("metadata", obj(&[("len", (len as f64).into())])),
-        ]);
-        wait(self.put_js(key, body, &opts)).await.map(|_| ())
-    }
-}
-
 impl Bucket {
     /// `len` bytes at `off` of `key`'s version `etag` as an R2 object body
     /// (`.body` a stream, `.arrayBuffer()`); None when the object is gone or
@@ -145,46 +106,6 @@ pub async fn pipe_whole(s: &ReadableStream, w: &WritableStream) -> Res<()> {
     let opts = web_sys::StreamPipeOptions::new();
     opts.set_prevent_close(true);
     wait(s.pipe_to_with_options(w, &opts)).await.map(|_| ())
-}
-
-/// Write `take` bytes of `s` after skipping `skip` into `w`.
-pub async fn pipe_slice(
-    s: &ReadableStream,
-    mut skip: u64,
-    mut take: u64,
-    w: &WritableStream,
-) -> Res<()> {
-    let r: ReadableStreamDefaultReader = s.get_reader().unchecked_into();
-    let wr = w.get_writer()?;
-    let out = async {
-        while take > 0 {
-            let c = wait(r.read()).await?;
-            if get(&c, "done").as_bool() == Some(true) {
-                return Err(err("short piece"));
-            }
-            let mut v: Uint8Array = get(&c, "value").unchecked_into();
-            let n = v.byte_length() as u64;
-            if skip >= n {
-                skip -= n;
-                continue;
-            }
-            if skip > 0 {
-                v = v.subarray(skip as u32, n as u32);
-                skip = 0;
-            }
-            let n = v.byte_length() as u64;
-            if n > take {
-                v = v.subarray(0, take as u32);
-            }
-            take -= (v.byte_length() as u64).min(take);
-            wait(wr.write_with_chunk(&v)).await?;
-        }
-        Ok(())
-    }
-    .await;
-    wr.release_lock();
-    let _ = r.cancel();
-    out
 }
 
 pub async fn write(wr: &WritableStreamDefaultWriter, v: &Uint8Array) -> Res<()> {

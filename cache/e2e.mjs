@@ -1,9 +1,9 @@
 // node cache/e2e.mjs: the built Worker (`worker-build --release`) under
-// `wrangler dev` with local R2, KV and Durable Objects (CHUNK_MIB 1). For each
-// store: whole and ranged GETs (pieces cut at both ends, one byte, the last
+// `wrangler dev` with local R2 and Durable Objects (CHUNK_MIB 1). Through R2 and
+// the shards: whole and ranged GETs (pieces cut at both ends, one byte, the last
 // short piece) byte for byte against the object; reads repeated until every
 // piece is stored; then the object is deleted from R2 and every range must
-// still come back whole from KV / the shards alone. Bad signatures, expired
+// still come back whole from the shards alone. Bad signatures, expired
 // URLs, bad ranges and HEAD answer as they should.
 import { spawn, execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
@@ -35,7 +35,7 @@ sh(["r2", "object", "put", `fv-weights/${objKey}`, "--file", file, "--local"]);
 
 const dev = spawn(
   "npx",
-  [...wrangler, "dev", "--port", String(PORT), "--var", "CHUNK_MIB:1", "--var", "SHARDS:4", "--var", "FILLS:8", ...common],
+  [...wrangler, "dev", "--port", String(PORT), "--var", "CHUNK_MIB:1", "--var", "SHARDS:4", ...common],
   { cwd: here, stdio: ["ignore", "pipe", "pipe"] },
 );
 let log = "";
@@ -89,9 +89,9 @@ try {
   assert.equal((await get(url(objKey, { size, etag, sig: "00".repeat(32) }))).status, 403);
   assert.equal((await get(url(objKey, { size: size + 1, etag, sig: undefined }).replace(`size=${size + 1}`, `size=${size}`))).status, 403);
   assert.equal((await get(url(objKey, { exp: 1000, size, etag }))).status, 403);
-  assert.equal((await get(v("kv"), `bytes=${size}-`)).status, 416);
+  assert.equal((await get(v("do"), `bytes=${size}-`)).status, 416);
   assert.equal((await get(v("nope"))).status, 400);
-  const hd = await fetch(v("kv"), { method: "HEAD" });
+  const hd = await fetch(v("do"), { method: "HEAD" });
   assert.equal(hd.status, 200);
   assert.equal(hd.headers.get("content-length"), String(size));
 
@@ -108,23 +108,20 @@ try {
     assert.ok(whole.body.equals(data), `${label} ${store}: whole object differs`);
   };
 
-  for (const store of ["r2", "kv", "do"]) await check(store, "cold");
-  // KV writes run after their response, a few at a time: read until stored.
-  for (let i = 0; i < 6; i++) {
-    for (const store of ["kv", "do"]) await check(store, `fill ${i}`);
-    await new Promise((r) => setTimeout(r, 500));
-  }
+  for (const store of ["r2", "do"]) await check(store, "cold");
+  // Once more: pieces a cut or second request passed through are stored now.
+  await check("do", "fill");
 
   sh(["r2", "object", "delete", `fv-weights/${objKey}`, "--local"]);
   const gone = await get(v("r2"), "bytes=0-9");
   assert.notEqual(gone.status === 206 && gone.body.equals(data.subarray(0, 10)), true, "R2 still serves the object");
   const mark = log.length;
-  for (const store of ["kv", "do"]) await check(store, "from the store alone");
+  await check("do", "from the store alone");
   await new Promise((r) => setTimeout(r, 500));
   const misses = log
     .slice(mark)
     .split("\n")
-    .filter((l) => /cache (kv|do) /.test(l))
+    .filter((l) => /cache do /.test(l))
     .filter((l) => {
       const [h, n] = l.split(" ")[2].split("/");
       return h !== n;
@@ -133,7 +130,7 @@ try {
 
   const lines = log.split("\n").filter((l) => l.includes("cache "));
   console.log(lines.slice(-6).join("\n"));
-  console.log(`e2e: ok (${size} bytes, r2 / kv / do, ${lines.length} responses)`);
+  console.log(`e2e: ok (${size} bytes, r2 / do, ${lines.length} responses)`);
 } catch (e) {
   console.error(log.split("\n").slice(-60).join("\n"));
   console.error(e);
