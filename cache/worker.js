@@ -155,14 +155,15 @@ export default {
     const ttl = Number(env.TTL_DAYS || 7) * 86400;
     const first = Math.floor(a / chunk);
     const last = Math.floor(b / chunk);
-    // Every piece's KV lookup starts now; the response starts as soon as the
-    // first piece is found (or missed), and a missing piece is read from R2
-    // and written to KV after it.
+    // A piece's KV lookup starts while the one before it is sent (one ahead,
+    // never more: an open KV stream holds its bytes, and an isolate has 128 MB
+    // for every response it serves). The response starts on the first piece's
+    // lookup; a missing piece is read from R2 and written to KV after it.
     const pieces = Array.from({ length: last - first + 1 }, (_, j) => {
       const i = first + j;
       const off = i * chunk;
       const plen = Math.min(chunk, size - off);
-      const hit = (async () => {
+      const lookup = async () => {
         const kvKey = await pieceKey(key, h.etag, i);
         try {
           const r = await env.CACHE.getWithMetadata(kvKey, { type: "stream", cacheTtl: 3600 });
@@ -173,9 +174,16 @@ export default {
         }
         ctx.waitUntil(fill(env, key, h.etag, kvKey, off, plen, ttl));
         return null;
-      })();
-      return { off, plen, hit };
+      };
+      const p = {
+        off,
+        plen,
+        hit: null, // the lookup's promise, once started
+        start: () => (p.hit ??= lookup()),
+      };
+      return p;
     });
+    pieces[0].start();
 
     const { readable, writable } = new FixedLengthStream(len);
     // A whole stream goes through the runtime's pipe (no JS per byte); only
@@ -193,10 +201,11 @@ export default {
       (async () => {
         let hits = 0;
         try {
-          for (const p of pieces) {
+          for (const [n, p] of pieces.entries()) {
             const s = Math.max(a, p.off); // first byte of this piece to send
             const e = Math.min(b, p.off + p.plen - 1); // last
-            const hit = await p.hit;
+            const hit = await p.start();
+            if (n + 1 < pieces.length) pieces[n + 1].start();
             if (hit) {
               hits++;
               if (s === p.off && e === p.off + p.plen - 1) await whole(hit);
@@ -213,7 +222,7 @@ export default {
           await writable.close();
         } catch (e) {
           console.log(`serve ${key}: ${e}`);
-          for (const p of pieces) p.hit.then((h) => h && h.cancel().catch(() => {}));
+          for (const p of pieces) if (p.hit) p.hit.then((h) => h && h.cancel().catch(() => {}));
           await writable.abort(e).catch(() => {});
         }
         console.log(`cache ${hits}/${pieces.length} ${key} ${a}-${b}`);
