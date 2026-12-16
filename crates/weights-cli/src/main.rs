@@ -1,8 +1,8 @@
 //! `weights`: parallel, resumable, ranged transfers of model weight trees.
 //!
 //! ```text
-//! weights get URL_OR_PATH DEST [--size N] [--sha256 HEX]
-//! weights plan PLAN [--root DIR]        # lines: SOURCE [SIZE] DEST [sha256=HEX] ("-" reads stdin)
+//! weights get URL_OR_PATH DEST [--size N] [--sha256 HEX] [--fallback URL_OR_PATH]
+//! weights plan PLAN [--root DIR]        # lines: SOURCE [SIZE] DEST [sha256=HEX] [fallback=SOURCE] ("-" reads stdin)
 //! weights copy PATH... --from ROOT --to DIR
 //! ```
 //!
@@ -11,6 +11,8 @@
 //! checked, when one is given); a rerun resumes the missing ranges and skips
 //! finished files. Once no range is left to start, idle workers split the
 //! slowest ranges in flight (`--no-split`: off). `-H 'Name: value'` adds a header to every HTTP request.
+//! A fallback source (e.g. the R2 presigned GET behind the KV cache in
+//! `cache/`) takes over a file the first source failed.
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
@@ -72,8 +74,11 @@ enum Cmd {
         /// The file's SHA-256: checked before the rename.
         #[arg(long)]
         sha256: Option<String>,
+        /// Another source of the same bytes, used when the first fails.
+        #[arg(long)]
+        fallback: Option<String>,
     },
-    /// Every line of a plan: `SOURCE [SIZE] DEST [sha256=HEX]`.
+    /// Every line of a plan: `SOURCE [SIZE] DEST [sha256=HEX] [fallback=SOURCE]`.
     Plan {
         plan: PathBuf,
         /// Directory that relative destinations are under.
@@ -114,11 +119,13 @@ fn main() -> Result<()> {
             dest,
             size,
             sha256,
+            fallback,
         } => vec![Item {
             src: Source::parse(&src),
             dest,
             size,
             sha256,
+            fallback: fallback.as_deref().map(Source::parse),
         }],
         Cmd::Plan { plan, root } => weights::read_plan(&plan, root.as_deref())?,
         Cmd::Copy { paths, from, to } => weights::tree_items(&paths, &from, &to)?,
@@ -134,7 +141,8 @@ fn main() -> Result<()> {
         s.rate_gbps(),
         [
             (s.slow_restarts, "slow GETs cut"),
-            (s.splits, "tail splits")
+            (s.splits, "tail splits"),
+            (s.fallbacks as u64, "files from their fallback")
         ]
         .iter()
         .filter(|(n, _)| *n > 0)

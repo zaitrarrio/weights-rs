@@ -1,0 +1,212 @@
+// weights-cache: a read-through Cloudflare KV cache in front of an R2 bucket.
+//
+//   GET /o/<key>?exp=<unix seconds>&sig=<hex>     [Range: bytes=a-b]
+//
+// `sig` is HMAC-SHA256(SIGN_KEY, "GET\n<key>\n<exp>") in hex (`sign` below,
+// `scripts/cache/plan.py`): a signed URL is its own authorization, like an R2
+// presigned GET, so boxes hold no key. The object is served in CHUNK-byte
+// pieces: each piece comes from KV when it is there; a missing piece is read
+// from R2 for this response and written to KV after it (`ctx.waitUntil`,
+// expiring after TTL_S), so the next reader of that piece gets it from KV.
+// Pieces are keyed by the object's key and etag: a changed object never mixes
+// with an older one's pieces. `x-weights-cache: <pieces from KV>/<pieces>`.
+//
+// Bindings: BUCKET (R2), CACHE (KV), secret SIGN_KEY; vars CHUNK_MIB (16; KV
+// values are capped at 25 MiB), TTL_DAYS (7).
+
+const enc = new TextEncoder();
+
+export function hex(buf) {
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hmacKey(secret) {
+  return crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [
+    "sign",
+  ]);
+}
+
+/// The signature of a GET of `key` until `exp` (unix seconds).
+export async function sign(secret, key, exp) {
+  return hex(await crypto.subtle.sign("HMAC", await hmacKey(secret), enc.encode(`GET\n${key}\n${exp}`)));
+}
+
+function eq(a, b) {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+/// `[start, end]` (inclusive) of a `Range: bytes=…` header for a `size`-byte
+/// object; null for no header, "bad" for one that cannot be served.
+export function parseRange(h, size) {
+  if (!h) return null;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(h.trim());
+  if (!m || (m[1] === "" && m[2] === "")) return "bad";
+  let a, b;
+  if (m[1] === "") {
+    const n = Number(m[2]);
+    if (n === 0) return "bad";
+    a = Math.max(0, size - n);
+    b = size - 1;
+  } else {
+    a = Number(m[1]);
+    b = m[2] === "" ? size - 1 : Math.min(Number(m[2]), size - 1);
+  }
+  if (a > b || a >= size) return "bad";
+  return [a, b];
+}
+
+// The object's size and etag, read for every request: pieces are keyed by
+// the etag, so a replaced object never serves an older one's pieces.
+async function head(env, key) {
+  const o = await env.BUCKET.head(key);
+  return o ? { size: o.size, etag: o.etag } : null;
+}
+
+async function pieceKey(key, etag, i) {
+  const d = hex(await crypto.subtle.digest("SHA-256", enc.encode(`${key}\n${etag}`)));
+  return `c/${d}/${i}`;
+}
+
+// Pieces being written to KV by this isolate (one writer per piece).
+const filling = new Set();
+
+/// Write piece `i` (`len` bytes at `off`) of `key` to KV from R2.
+async function fill(env, key, etag, kvKey, off, len, ttl) {
+  if (filling.has(kvKey)) return;
+  filling.add(kvKey);
+  try {
+    const o = await env.BUCKET.get(key, { range: { offset: off, length: len }, onlyIf: { etagMatches: etag } });
+    if (!o || !o.body) return;
+    await env.CACHE.put(kvKey, o.body, { expirationTtl: ttl, metadata: { len } });
+  } catch (e) {
+    console.log(`fill ${kvKey}: ${e}`);
+  } finally {
+    filling.delete(kvKey);
+  }
+}
+
+/// Write `take` bytes of `stream` after skipping `skip` into `writer`.
+async function pipeSlice(stream, skip, take, writer) {
+  const r = stream.getReader();
+  try {
+    while (take > 0) {
+      const { done, value } = await r.read();
+      if (done) throw new Error("short piece");
+      let v = value;
+      if (skip > 0) {
+        if (v.byteLength <= skip) {
+          skip -= v.byteLength;
+          continue;
+        }
+        v = v.subarray(skip);
+        skip = 0;
+      }
+      if (v.byteLength > take) v = v.subarray(0, take);
+      await writer.write(v);
+      take -= v.byteLength;
+    }
+  } finally {
+    r.cancel().catch(() => {});
+  }
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    if (req.method !== "GET" && req.method !== "HEAD") return new Response("method", { status: 405 });
+    const u = new URL(req.url);
+    if (!u.pathname.startsWith("/o/")) return new Response("not found", { status: 404 });
+    const key = decodeURIComponent(u.pathname.slice(3));
+    const exp = u.searchParams.get("exp") || "";
+    const sig = u.searchParams.get("sig") || "";
+    if (!/^\d+$/.test(exp) || Number(exp) < Date.now() / 1000) return new Response("expired", { status: 403 });
+    if (!env.SIGN_KEY || !eq(sig, await sign(env.SIGN_KEY, key, exp)))
+      return new Response("bad signature", { status: 403 });
+
+    const h = await head(env, key);
+    if (!h) return new Response("missing", { status: 404 });
+    const size = h.size;
+    const range = parseRange(req.headers.get("range"), size);
+    if (range === "bad")
+      return new Response("range", { status: 416, headers: { "content-range": `bytes */${size}` } });
+    const [a, b] = range || [0, size - 1];
+    const len = size === 0 ? 0 : b - a + 1;
+    const headers = {
+      "content-type": "application/octet-stream",
+      "content-length": String(len),
+      "accept-ranges": "bytes",
+      etag: h.etag,
+    };
+    if (range) headers["content-range"] = `bytes ${a}-${b}/${size}`;
+    const status = range ? 206 : 200;
+    if (req.method === "HEAD" || len === 0) return new Response(null, { status, headers });
+
+    const chunk = Number(env.CHUNK_MIB || 16) * 1024 * 1024;
+    const ttl = Number(env.TTL_DAYS || 7) * 86400;
+    const first = Math.floor(a / chunk);
+    const last = Math.floor(b / chunk);
+    // Every piece's KV lookup at once; R2 is read only for the misses.
+    const pieces = await Promise.all(
+      Array.from({ length: last - first + 1 }, async (_, j) => {
+        const i = first + j;
+        const off = i * chunk;
+        const plen = Math.min(chunk, size - off);
+        const kvKey = await pieceKey(key, h.etag, i);
+        let hit = null;
+        try {
+          const r = await env.CACHE.getWithMetadata(kvKey, { type: "stream", cacheTtl: 3600 });
+          if (r.value && r.metadata && r.metadata.len === plen) hit = r.value;
+          else if (r.value) r.value.cancel().catch(() => {});
+        } catch (e) {
+          console.log(`kv ${kvKey}: ${e}`);
+        }
+        return { i, off, plen, kvKey, hit };
+      }),
+    );
+    const hits = pieces.filter((p) => p.hit).length;
+    headers["x-weights-cache"] = `${hits}/${pieces.length}`;
+    for (const p of pieces) if (!p.hit) ctx.waitUntil(fill(env, key, h.etag, p.kvKey, p.off, p.plen, ttl));
+
+    const { readable, writable } = new FixedLengthStream(len);
+    // A whole stream goes through the runtime's pipe (no JS per byte); only
+    // the partial first and last pieces of a range are sliced here.
+    const whole = (stream) => stream.pipeTo(writable, { preventClose: true });
+    const slice = async (stream, skip, take) => {
+      const w = writable.getWriter();
+      try {
+        await pipeSlice(stream, skip, take, w);
+      } finally {
+        w.releaseLock();
+      }
+    };
+    ctx.waitUntil(
+      (async () => {
+        try {
+          for (const p of pieces) {
+            const s = Math.max(a, p.off); // first byte of this piece to send
+            const e = Math.min(b, p.off + p.plen - 1); // last
+            if (p.hit) {
+              if (s === p.off && e === p.off + p.plen - 1) await whole(p.hit);
+              else await slice(p.hit, s - p.off, e - s + 1);
+            } else {
+              const o = await env.BUCKET.get(key, {
+                range: { offset: s, length: e - s + 1 },
+                onlyIf: { etagMatches: h.etag },
+              });
+              if (!o || !o.body) throw new Error("changed or gone in R2");
+              await whole(o.body);
+            }
+          }
+          await writable.close();
+        } catch (e) {
+          console.log(`serve ${key}: ${e}`);
+          for (const p of pieces) if (p.hit) p.hit.cancel().catch(() => {});
+          await writable.abort(e).catch(() => {});
+        }
+      })(),
+    );
+    return new Response(readable, { status, headers });
+  },
+};

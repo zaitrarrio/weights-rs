@@ -214,8 +214,26 @@ impl Table {
 pub enum Origin {
     /// The Hub at each tree's pinned revision.
     Hub,
-    /// R2 through presigned GETs: key → URL.
-    Plan(BTreeMap<String, String>),
+    /// R2 through presigned GETs: key → URL (and its fallback).
+    Plan(BTreeMap<String, PlanUrl>),
+}
+
+/// A plan's URL for one key: `url`, and `fallback` when the plan gives one
+/// (`{"url": …, "fallback": …}`, e.g. the KV cache's signed GET with the R2
+/// presigned GET behind it; [`Item::fallback`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanUrl {
+    pub url: String,
+    pub fallback: Option<String>,
+}
+
+impl From<&str> for PlanUrl {
+    fn from(u: &str) -> Self {
+        Self {
+            url: u.to_string(),
+            fallback: None,
+        }
+    }
 }
 
 /// A file as recorded in a tree's `.weights.tsv`.
@@ -335,7 +353,7 @@ pub fn resolve(
         }
         Origin::Plan(plan) => {
             let base = format!("weights/{}/", tree.name);
-            let mut revs: BTreeMap<&str, Vec<(&str, &str)>> = BTreeMap::new();
+            let mut revs: BTreeMap<&str, Vec<(&str, &PlanUrl)>> = BTreeMap::new();
             for (k, u) in plan {
                 if let Some(rest) = k.strip_prefix(&base)
                     && let Some((rev, path)) = rest.split_once('/')
@@ -359,7 +377,12 @@ pub fn resolve(
             let sums = files
                 .iter()
                 .filter(|(p, _)| matches!(*p, "sha256.txt" | "SHA256SUMS" | "SHA256SUMS.txt"))
-                .map(|(_, u)| read_sums(http, u))
+                .map(|(_, u)| {
+                    read_sums(http, &u.url).or_else(|e| match &u.fallback {
+                        Some(f) => read_sums(http, f),
+                        None => Err(e),
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?
                 .into_iter()
                 .flatten()
@@ -368,7 +391,10 @@ pub fn resolve(
                 .into_iter()
                 .filter(|(p, _)| in_tree(p))
                 .map(|(p, u)| {
-                    let it = Item::new(Source::Url(u.to_string()), dest.join(p), None);
+                    let mut it = Item::new(Source::Url(u.url.clone()), dest.join(p), None);
+                    if let Some(f) = &u.fallback {
+                        it = it.with_fallback(Source::Url(f.clone()));
+                    }
                     match sums.get(p) {
                         Some(h) => it.with_sha256(h.clone()),
                         None => it,
@@ -405,8 +431,9 @@ pub fn parse_sums(s: &str) -> Vec<(String, String)> {
 }
 
 /// Read a plan from a file, `-` or an http(s) URL: a JSON object of R2 keys
-/// to presigned GET URLs. Its URLs are credentials: nothing prints them.
-pub fn read_plan_map(src: &str, http: &Http) -> Result<BTreeMap<String, String>> {
+/// to presigned GET URLs, or to `{"url": URL, "fallback": URL}`. Its URLs
+/// are credentials: nothing prints them.
+pub fn read_plan_map(src: &str, http: &Http) -> Result<BTreeMap<String, PlanUrl>> {
     let text = if src.starts_with("http://") || src.starts_with("https://") {
         let mut s = String::new();
         http.get(src, None)?
@@ -427,9 +454,23 @@ pub fn read_plan_map(src: &str, http: &Http) -> Result<BTreeMap<String, String>>
         .as_object()
         .ok_or_else(|| anyhow!("plan: expected an object of R2 keys to URLs"))?;
     obj.iter()
-        .map(|(k, u)| match u.as_str() {
-            Some(u) => Ok((k.clone(), u.to_string())),
-            None => bail!("plan: {k}: expected a URL string"),
+        .map(|(k, u)| {
+            let s = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
+            let p = match u {
+                serde_json::Value::String(u) => PlanUrl::from(u.as_str()),
+                serde_json::Value::Object(o) => PlanUrl {
+                    url: s(o.get("url"))
+                        .ok_or_else(|| anyhow!("plan: {k}: `url` is not a string"))?,
+                    fallback: match o.get("fallback") {
+                        None | Some(serde_json::Value::Null) => None,
+                        f => Some(
+                            s(f).ok_or_else(|| anyhow!("plan: {k}: `fallback` is not a string"))?,
+                        ),
+                    },
+                },
+                _ => bail!("plan: {k}: expected a URL string or {{\"url\", \"fallback\"}}"),
+            };
+            Ok((k.clone(), p))
         })
         .collect()
 }
@@ -1007,20 +1048,48 @@ variant v2  lora base:text_encoder,vae
     }
 
     #[test]
+    fn plan_values_are_urls_or_url_and_fallback() {
+        let f = std::env::temp_dir().join(format!("weights-plan-{}.json", std::process::id()));
+        std::fs::write(
+            &f,
+            r#"{"a": "https://x/a?s", "b": {"url": "https://c/b?sig", "fallback": "https://x/b?s"},
+                "c": {"url": "https://c/c", "fallback": null}}"#,
+        )
+        .unwrap();
+        let http = Http::from_env(Duration::from_secs(5));
+        let m = read_plan_map(f.to_str().unwrap(), &http).unwrap();
+        assert_eq!(m["a"], PlanUrl::from("https://x/a?s"));
+        assert_eq!(m["b"].fallback.as_deref(), Some("https://x/b?s"));
+        assert_eq!(m["c"], PlanUrl::from("https://c/c"));
+        for bad in [
+            r#"{"a": 1}"#,
+            r#"{"a": {"fallback": "u"}}"#,
+            r#"{"a": {"url": "u", "fallback": 2}}"#,
+        ] {
+            std::fs::write(&f, bad).unwrap();
+            assert!(read_plan_map(f.to_str().unwrap(), &http).is_err(), "{bad}");
+        }
+        let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
     fn plan_resolves_one_revision_with_sums() {
         let t = Table::parse(T).unwrap();
         let mut plan = BTreeMap::new();
         plan.insert(
             "weights/conv/r1/a.safetensors".to_string(),
-            "https://x/a?sig".to_string(),
+            PlanUrl {
+                url: "https://x/a?sig".to_string(),
+                fallback: Some("https://y/a?sig".to_string()),
+            },
         );
         plan.insert(
             "weights/conv/r0/old.safetensors".to_string(),
-            "https://x/old".to_string(),
+            PlanUrl::from("https://x/old"),
         );
         plan.insert(
             "weights/lora/v/l.safetensors".to_string(),
-            "https://x/l".to_string(),
+            PlanUrl::from("https://x/l"),
         );
         let http = Http::from_env(Duration::from_secs(5));
         let (rev, items) = resolve(
@@ -1034,6 +1103,10 @@ variant v2  lora base:text_encoder,vae
         assert_eq!(rev, "r1");
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].dest, Path::new("/w/conv/a.safetensors"));
+        assert_eq!(
+            items[0].fallback,
+            Some(Source::Url("https://y/a?sig".to_string()))
+        );
         let (rev, _) = resolve(
             &t,
             &Want::parse("lora").unwrap(),

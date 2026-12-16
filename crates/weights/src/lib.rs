@@ -27,7 +27,7 @@
 //! which, like presigned query strings, never appear in logs or errors.
 //!
 //! [`fetch`] runs a list of [`Item`]s; [`plan_items`] parses the plain plan
-//! format `SOURCE [SIZE] DEST [sha256=HEX]` (one per line) and [`tree_items`]
+//! format `SOURCE [SIZE] DEST [sha256=HEX] [fallback=SOURCE]` (one per line) and [`tree_items`]
 //! lists a local directory tree; [`hf::items`] lists a Hugging Face repo.
 //! [`local_state`] and [`check_space`] report what a fetch would do without
 //! touching the network.
@@ -75,6 +75,12 @@ pub struct Item {
     /// and `DEST.part.done` are removed and the item fails. A destination
     /// already at its size is skipped without hashing.
     pub sha256: Option<String>,
+    /// Another source of the same bytes, e.g. the R2 presigned GET behind a
+    /// cache. When a [`fetch`] fails (a range out of retries, a probe, a
+    /// SHA-256 mismatch) the items not yet complete that have a fallback are
+    /// fetched again from it, keeping the ranges already recorded; `src` then
+    /// gets at most 3 attempts per range instead of [`Options::retries`].
+    pub fallback: Option<Source>,
 }
 
 impl Item {
@@ -84,11 +90,17 @@ impl Item {
             dest: dest.into(),
             size,
             sha256: None,
+            fallback: None,
         }
     }
 
     pub fn with_sha256(mut self, hex: impl Into<String>) -> Self {
         self.sha256 = Some(hex.into());
+        self
+    }
+
+    pub fn with_fallback(mut self, src: Source) -> Self {
+        self.fallback = Some(src);
         self
     }
 }
@@ -181,6 +193,9 @@ pub enum Event {
     /// `item` is complete and renamed into place by this call (items
     /// already complete at their destination are not reported).
     Done { item: usize },
+    /// The transfer failed and `item` is fetched again from its
+    /// [`Item::fallback`]; its recorded ranges are kept.
+    Fallback { item: usize },
 }
 
 /// A callback for [`Event`]s.
@@ -293,6 +308,8 @@ pub struct Stats {
     /// Tail splits: ranges in flight whose back part an idle worker took
     /// ([`Options::split_tail`]).
     pub splits: u64,
+    /// Items fetched again from their [`Item::fallback`].
+    pub fallbacks: usize,
 }
 
 impl Stats {
@@ -302,7 +319,8 @@ impl Stats {
 }
 
 /// Parse a plan: one item per line, `SOURCE DEST` or `SOURCE SIZE DEST`,
-/// optionally followed by `sha256=<64 hex>`; blank lines and `#` comments are
+/// optionally followed by `sha256=<64 hex>` and `fallback=<SOURCE>` (either
+/// order, [`Item::fallback`]); blank lines and `#` comments are
 /// ignored. A relative DEST is joined to `dest_root` when given.
 /// (`fetch_plan.py` in h3-rs prints this format.)
 pub fn plan_items(text: &str, dest_root: Option<&Path>) -> Result<Vec<Item>> {
@@ -314,13 +332,22 @@ pub fn plan_items(text: &str, dest_root: Option<&Path>) -> Result<Vec<Item>> {
         }
         let mut f: Vec<&str> = line.split_whitespace().collect();
         let mut sha256 = None;
-        if let Some(h) = f.last().and_then(|t| t.strip_prefix("sha256="))
-            && f.len() > 2
-        {
-            if !is_sha256(h) {
-                bail!("plan line {}: `sha256=` takes 64 hex digits", n + 1);
+        let mut fallback = None;
+        while f.len() > 2 {
+            let t = f[f.len() - 1];
+            if let Some(h) = t.strip_prefix("sha256=") {
+                if !is_sha256(h) || sha256.is_some() {
+                    bail!("plan line {}: `sha256=` takes 64 hex digits, once", n + 1);
+                }
+                sha256 = Some(h.to_ascii_lowercase());
+            } else if let Some(u) = t.strip_prefix("fallback=") {
+                if u.is_empty() || fallback.is_some() {
+                    bail!("plan line {}: `fallback=` takes one source", n + 1);
+                }
+                fallback = Some(Source::parse(u));
+            } else {
+                break;
             }
-            sha256 = Some(h.to_ascii_lowercase());
             f.pop();
         }
         let (src, size, dest) = match f.as_slice() {
@@ -334,7 +361,7 @@ pub fn plan_items(text: &str, dest_root: Option<&Path>) -> Result<Vec<Item>> {
                 d,
             ),
             _ => bail!(
-                "plan line {}: expected `SOURCE [SIZE] DEST [sha256=HEX]`",
+                "plan line {}: expected `SOURCE [SIZE] DEST [sha256=HEX] [fallback=SOURCE]`",
                 n + 1
             ),
         };
@@ -348,6 +375,7 @@ pub fn plan_items(text: &str, dest_root: Option<&Path>) -> Result<Vec<Item>> {
             dest,
             size,
             sha256,
+            fallback,
         });
     }
     Ok(items)
@@ -376,6 +404,7 @@ pub fn tree_items(paths: &[PathBuf], root: &Path, dest: &Path) -> Result<Vec<Ite
                 dest: dest.join(rel),
                 size: Some(m.len()),
                 sha256: None,
+                fallback: None,
             });
         }
         Ok(())
@@ -640,8 +669,45 @@ pub fn part_paths(dest: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// Transfer every item; see the crate docs. Fails if any range fails after
-/// its retries (finished ranges stay recorded for the next attempt).
+/// its retries (finished ranges stay recorded for the next attempt). When it
+/// fails and items not yet complete have an [`Item::fallback`], those are
+/// fetched again from it (once) and the call fails only if that does.
 pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
+    let t0 = Instant::now();
+    let first = fetch_pass(items, opts);
+    let e = match first {
+        Ok(s) => return Ok(s),
+        Err(e) => e,
+    };
+    if opts.cancelled() {
+        return Err(e);
+    }
+    let chunk = opts.chunk.max(1);
+    let mut again: Vec<Item> = items.to_vec();
+    let mut switched = 0;
+    for (i, it) in again.iter_mut().enumerate() {
+        let Some(fb) = it.fallback.take() else {
+            continue;
+        };
+        if local_state(it, chunk) == Local::Present {
+            continue;
+        }
+        it.src = fb;
+        switched += 1;
+        opts.emit(Event::Fallback { item: i });
+    }
+    if switched == 0 {
+        return Err(e);
+    }
+    eprintln!("weights: {e:#}; fetching {switched} file(s) again from their fallback");
+    let mut s =
+        fetch_pass(&again, opts).with_context(|| format!("after a fallback from: {e:#}"))?;
+    s.fallbacks = switched;
+    s.seconds = t0.elapsed().as_secs_f64();
+    Ok(s)
+}
+
+fn fetch_pass(items: &[Item], opts: &Options) -> Result<Stats> {
     let t0 = Instant::now();
     for it in items {
         if let Some(h) = &it.sha256
@@ -807,6 +873,15 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
             );
             let retries = opts.retries.max(1);
             std::thread::spawn(move || {
+                // A source with a fallback gives up sooner: the fallback is
+                // the retry.
+                let retries_for = |f: &FileState| {
+                    if f.item.fallback.is_some() {
+                        retries.min(3)
+                    } else {
+                        retries
+                    }
+                };
                 // One write buffer per worker: a range is written in blocks
                 // of up to `buf_len`, not one `pwrite` per TLS record.
                 let mut buf = vec![0u8; buf_len];
@@ -840,7 +915,7 @@ pub fn fetch(items: &[Item], opts: &Options) -> Result<Stats> {
                         match transfer(&agent, f, &piece, &mut buf, &moved, &pace, &opts) {
                             Ok(()) => break Ok(()),
                             Err(_) if opts.cancelled() => break Err(None),
-                            Err(e) if attempt < retries => {
+                            Err(e) if attempt < retries_for(f) => {
                                 eprintln!(
                                     "weights: {} range {} attempt {attempt}: {e:#}",
                                     f.item.dest.display(),

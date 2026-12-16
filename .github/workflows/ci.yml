@@ -13,6 +13,15 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+  cache:
+    # The KV cache Worker (cache/) against fake R2 / KV bindings.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test cache/*.test.mjs
   static:
     # The static x86_64 Linux binary the boot scripts download on fresh GPU
     # boxes, built on every push so a break shows before a release. Releases

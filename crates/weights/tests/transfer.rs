@@ -224,18 +224,21 @@ fn ranged_download_of_several_files_is_exact() {
             dest: dir.join("x/a.bin"),
             size: None,
             sha256: None,
+            fallback: None,
         },
         Item {
             src: Source::Url(format!("{}/b.bin", s.url)),
             dest: dir.join("b.bin"),
             size: Some(b.len() as u64),
             sha256: None,
+            fallback: None,
         },
         Item {
             src: Source::Url(format!("{}/c.bin", s.url)),
             dest: dir.join("c.bin"),
             size: Some(0),
             sha256: None,
+            fallback: None,
         },
     ];
     let st = fetch(&items, &opts(256 << 10, 8)).unwrap();
@@ -273,6 +276,7 @@ fn failed_and_truncated_ranges_are_retried() {
             dest: dir.join("a.bin"),
             size: Some(a.len() as u64),
             sha256: None,
+            fallback: None,
         }];
         let st = fetch(&items, &opts(100_000, 4)).unwrap();
         assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
@@ -294,6 +298,7 @@ fn a_server_without_ranges_is_read_in_one_stream() {
         dest: dir.join("a.bin"),
         size: None,
         sha256: None,
+        fallback: None,
     }];
     fetch(&items, &opts(64 << 10, 8)).unwrap();
     assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), a);
@@ -318,6 +323,7 @@ fn an_interrupted_transfer_resumes_only_the_missing_ranges() {
         dest: dest.clone(),
         size: Some(a.len() as u64),
         sha256: None,
+        fallback: None,
     }];
     let st = fetch(&items, &opts(chunk as u64, 3)).unwrap();
     assert_eq!(std::fs::read(&dest).unwrap(), a);
@@ -400,6 +406,23 @@ fn plans_parse_with_and_without_sizes() {
         (p[1].size, p[1].dest.clone(), p[1].sha256.clone()),
         (None, PathBuf::from("b.bin"), Some(h.to_ascii_lowercase()))
     );
+    // fallback= in either order with sha256=; each at most once.
+    let p = plan_items(
+        &format!(
+            "https://c.example/o/a?sig=1 5 a.bin fallback=https://r2.example/a?X-Amz-Signature=2 sha256={h}\n\
+             https://c.example/o/b b.bin sha256={h} fallback=/vol/b\n"
+        ),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        p[0].fallback,
+        Some(Source::Url("https://r2.example/a?X-Amz-Signature=2".into()))
+    );
+    assert_eq!((p[0].size, p[0].sha256.is_some()), (Some(5), true));
+    assert_eq!(p[1].fallback, Some(Source::Path("/vol/b".into())));
+    assert!(plan_items("https://x/a a.bin fallback=/a fallback=/b\n", None).is_err());
+    assert!(plan_items("https://x/a a.bin fallback=\n", None).is_err());
     assert!(plan_items("https://r2.example/a a.bin sha256=abc\n", None).is_err());
     assert!(plan_items("https://r2.example/a 5 a.bin sha256=x y\n", None).is_err());
     assert_eq!(
@@ -435,6 +458,7 @@ fn errors_never_carry_a_presigned_signature() {
         dest: dir.join("m"),
         size: None,
         sha256: None,
+        fallback: None,
     }];
     let e = format!("{:#}", fetch(&items, &opts(1 << 20, 2)).unwrap_err());
     assert!(e.contains("404") && !e.contains("topsecret"), "{e}");
@@ -452,6 +476,7 @@ fn a_trickling_get_is_cut_and_its_rest_fetched_again() {
         dest: d.join("big.bin"),
         size: None,
         sha256: None,
+        fallback: None,
     }];
     let mut o = opts(chunk as u64, 4);
     o.slow_after_s = 0.3;
@@ -469,6 +494,7 @@ fn a_trickling_get_is_cut_and_its_rest_fetched_again() {
         dest: d.join("big.bin"),
         size: None,
         sha256: None,
+        fallback: None,
     }];
     let mut o = opts(chunk as u64, 4);
     o.split_tail = false;
@@ -905,4 +931,135 @@ fn trees_fetch_through_a_plan_then_status_and_verify_offline() {
         .unwrap_err()
         .to_string();
     assert!(e.contains("nothing to fetch"), "{e}");
+}
+
+#[test]
+fn a_dead_cache_falls_back_to_its_source() {
+    let (a, b) = (data(900_001, 31), data(50_003, 32));
+    let origin = serve(
+        vec![("a.bin", a.clone()), ("b.bin", b.clone())],
+        Mode::Ranges,
+    );
+    // The cache knows b only; a is a 404 there.
+    let cache = serve(vec![("b.bin", b.clone())], Mode::Ranges);
+    let d = tmp("fallback-dead");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/a.bin?sig=cache-secret", cache.url)),
+            d.join("a.bin"),
+            Some(a.len() as u64),
+        )
+        .with_sha256(sha(&a))
+        .with_fallback(Source::Url(format!(
+            "{}/a.bin?X-Amz-Signature=s",
+            origin.url
+        ))),
+        Item::new(
+            Source::Url(format!("{}/b.bin", cache.url)),
+            d.join("b.bin"),
+            Some(b.len() as u64),
+        )
+        .with_fallback(Source::Url(format!("{}/b.bin", origin.url))),
+    ];
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev = events.clone();
+    let mut o = opts(100_000, 4);
+    o.on_event = Some(Arc::new(move |e| ev.lock().unwrap().push(e)));
+    let st = fetch(&items, &o).unwrap();
+    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), a);
+    assert_eq!(std::fs::read(d.join("b.bin")).unwrap(), b);
+    assert!(st.fallbacks >= 1, "{st:?}");
+    assert!(
+        events
+            .lock()
+            .unwrap()
+            .contains(&Event::Fallback { item: 0 })
+    );
+    // b came from the cache unless the failed pass stopped it first.
+    assert!(origin.requests.load(Ordering::SeqCst) > 0);
+}
+
+#[test]
+fn a_cache_serving_wrong_bytes_is_caught_by_the_sha256_and_replaced() {
+    let a = data(600_007, 33);
+    let mut bad = a.clone();
+    bad[300_000] ^= 1;
+    let origin = serve(vec![("a.bin", a.clone())], Mode::Ranges);
+    let cache = serve(vec![("a.bin", bad)], Mode::Ranges);
+    let d = tmp("fallback-sha");
+    let item = Item::new(
+        Source::Url(format!("{}/a.bin", cache.url)),
+        d.join("a.bin"),
+        Some(a.len() as u64),
+    )
+    .with_sha256(sha(&a))
+    .with_fallback(Source::Url(format!("{}/a.bin", origin.url)));
+    let st = fetch(std::slice::from_ref(&item), &opts(100_000, 4)).unwrap();
+    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), a);
+    assert_eq!(st.fallbacks, 1);
+    // Without a fallback the mismatch still fails the item.
+    let d2 = tmp("fallback-none");
+    let plain = Item {
+        dest: d2.join("a.bin"),
+        fallback: None,
+        ..item
+    };
+    assert!(fetch(&[plain], &opts(100_000, 4)).is_err());
+}
+
+#[test]
+fn a_fallback_keeps_the_ranges_the_cache_recorded() {
+    let a = data(1_000_000, 34);
+    let origin = serve(vec![("a.bin", a.clone())], Mode::Ranges);
+    // A cache that holds a, then dies: every request after the fourth is a 404.
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let cache_url = format!("http://{}", server.server_addr().to_ip().unwrap());
+    let body = a.clone();
+    std::thread::spawn(move || {
+        for (n, req) in server.incoming_requests().enumerate() {
+            let range = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Range"))
+                .map(|h| h.value.as_str().to_string());
+            match range {
+                Some(r) if n < 4 => {
+                    let (x, y) = r.trim_start_matches("bytes=").split_once('-').unwrap();
+                    let (x, y): (usize, usize) = (x.parse().unwrap(), y.parse().unwrap());
+                    let header = format!("bytes {x}-{y}/{}", body.len());
+                    let resp = tiny_http::Response::from_data(body[x..=y].to_vec())
+                        .with_status_code(206)
+                        .with_header(
+                            tiny_http::Header::from_bytes(&b"Content-Range"[..], header.as_bytes())
+                                .unwrap(),
+                        );
+                    let _ = req.respond(resp);
+                }
+                _ => {
+                    let _ = req.respond(tiny_http::Response::empty(404));
+                }
+            }
+        }
+    });
+    let d = tmp("fallback-resume");
+    let item = Item::new(
+        Source::Url(format!("{cache_url}/a.bin")),
+        d.join("a.bin"),
+        Some(a.len() as u64),
+    )
+    .with_sha256(sha(&a))
+    .with_fallback(Source::Url(format!("{}/a.bin", origin.url)));
+    // One worker: the size probe and ranges 0-2 come from the cache, then it fails.
+    let st = fetch(&[item], &opts(100_000, 1)).unwrap();
+    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), a);
+    assert_eq!(st.fallbacks, 1);
+    assert_eq!(
+        st.moved_bytes, 700_000,
+        "the fallback fetched only the seven ranges the cache did not"
+    );
+    assert_eq!(
+        origin.requests.load(Ordering::SeqCst),
+        8,
+        "a size probe and seven ranges"
+    );
 }
