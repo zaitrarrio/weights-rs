@@ -33,7 +33,11 @@ State and invariants only.
   (`docs/runs/2026-12-15-runpod-weights-write-blocks-tail-splits`, R2 →
   RunPod RTX 4090 EU-RO-1, 6 GB): kernel time at `-j 32` 25.9 → 11.6 s; `-j 64`
   with splits 17.6 s against 21.8 s without on the same host; `-j 64` beat 32
-  on one host and tied on another, so the default stays 32.
+  on one host and tied on another, so the default stays 32. The v0.4.0
+  release (`docs/runs/2026-12-16-runpod-weights-v0.4.0`, same route, a
+  48-vCPU host): `-j 32` 18.7 s against v0.3.0's 32.1 s and r2-fetch.py's
+  20.4 s, kernel time 29 s against 212 s; `-j 64` 16.1 s; splits gained
+  nothing at `-j 32` there.
 - Straggler watchdog (`Pace`, `--slow-after`): a slow GET is cut and the
   unwritten rest of its range is requested again, at most 4 cuts per piece
   and attempt; "slow" against `Pace`'s median first-byte wait + size / median body rate.
