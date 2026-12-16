@@ -85,6 +85,13 @@ None reached a file. The tail recorded:
 - Limits of this run: one pod, one data centre, two files, and the hit counts from a sampled
   tail.
 
+## Deleted
+
+On the owner's request (2026-12-16, after the run), the deployed Worker `weights-cache` was
+deleted, and with it the `Shard` Durable Object namespace and the ~16 GB in it. The KV
+namespace and the signing key were deleted too. The code stays in `cache/`, and the
+README's deploy steps bring it back.
+
 ## Files
 
 - `driver.py`, `start.sh`: the pod side.
