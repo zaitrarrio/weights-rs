@@ -9,8 +9,15 @@
 //! forwarded and written into rows as it arrives (a ROW of memory, not a
 //! piece), then marked whole; a second request for a piece being written
 //! reads its own bytes from R2 and stores nothing.
+//!
+//! Eviction: `pieces.at` is when a piece was last read (stamped at most once
+//! per `logic::touch_ms`). An alarm, set by the first request after the
+//! object starts and re-set while anything is stored, runs every
+//! `logic::sweep_ms` and deletes the pieces unread for EVICT_S seconds (7
+//! days) with their rows, and rows no piece claims that no fill of this
+//! instance is writing (a fill that failed or was cut short).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
 
@@ -20,6 +27,7 @@ use web_sys::{ReadableStreamDefaultReader, WritableStreamDefaultWriter};
 use worker::{DurableObject, Env, Request, Response, Result, State, durable_object};
 
 use crate::js::{self, Bucket, Identity, Res, Sql};
+use crate::logic;
 
 const ROW: u64 = 1 << 20;
 
@@ -28,6 +36,8 @@ pub struct Shard {
     state: State,
     env: Env,
     filling: Rc<RefCell<HashSet<String>>>,
+    /// Whether this instance knows an alarm is set.
+    alarm_set: Cell<bool>,
 }
 
 fn sql(state: &State) -> Sql {
@@ -53,6 +63,7 @@ impl DurableObject for Shard {
             state,
             env,
             filling: Rc::default(),
+            alarm_set: Cell::new(false),
         }
     }
 
@@ -71,6 +82,7 @@ impl DurableObject for Shard {
             return Response::error("bad piece request", 400);
         }
         let pk = format!("{o}/{i}");
+        self.ensure_alarm().await?;
         let s = sql(&self.state);
         let have = s
             .exec(
@@ -87,6 +99,17 @@ impl DurableObject for Shard {
         let mode;
         if stored {
             mode = "hit";
+            // Stamped before the rows are read: a sweep never takes a piece
+            // being served.
+            let now = js_sys::Date::now();
+            s.exec(
+                "UPDATE pieces SET at = ? WHERE k = ? AND at < ?",
+                &args(&[
+                    now.into(),
+                    pk.as_str().into(),
+                    (now - logic::touch_ms(self.evict_s()) as f64).into(),
+                ]),
+            );
             self.state.wait_until(async move {
                 finish(&w, serve_rows(&s, &pk, skip, take, &w).await).await;
             });
@@ -116,6 +139,80 @@ impl DurableObject for Shard {
         let mut res = Response::builder().with_status(200).stream(readable);
         res.headers_mut().set("x-shard", mode)?;
         Ok(res)
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        self.alarm_set.set(false);
+        let s = sql(&self.state);
+        let cutoff = js_sys::Date::now() - (self.evict_s() * 1000) as f64;
+        let old = args(&[cutoff.into()]);
+        let pieces = s
+            .exec("SELECT COUNT(*) AS n FROM pieces WHERE at < ?", &old)
+            .to_array();
+        let n = js::get(&pieces.get(0), "n").as_f64().unwrap_or(0.0);
+        s.exec(
+            "DELETE FROM rows WHERE k IN (SELECT k FROM pieces WHERE at < ?)",
+            &old,
+        );
+        s.exec("DELETE FROM pieces WHERE at < ?", &old);
+        let orphans = s
+            .exec(
+                "SELECT DISTINCT k FROM rows WHERE k NOT IN (SELECT k FROM pieces)",
+                &Array::new(),
+            )
+            .to_array();
+        let mut dropped = 0;
+        for r in orphans.iter() {
+            let k = js::get(&r, "k").as_string().unwrap_or_default();
+            if !self.filling.borrow().contains(&k) {
+                s.exec("DELETE FROM rows WHERE k = ?", &args(&[k.as_str().into()]));
+                dropped += 1;
+            }
+        }
+        let left = s
+            .exec("SELECT COUNT(*) AS n FROM rows", &Array::new())
+            .to_array();
+        let left = js::get(&left.get(0), "n").as_f64().unwrap_or(0.0);
+        if n > 0.0 || dropped > 0 {
+            worker::console_log!(
+                "shard sweep: {n} pieces unread, {dropped} unfinished, {left} rows left"
+            );
+        }
+        // Set here, not through `ensure_alarm`: while this handler runs,
+        // `getAlarm` may still name the alarm being handled.
+        if left > 0.0 {
+            self.state
+                .storage()
+                .set_alarm(logic::sweep_ms(self.evict_s()) as i64)
+                .await?;
+            self.alarm_set.set(true);
+        }
+        Response::ok("")
+    }
+}
+
+impl Shard {
+    fn evict_s(&self) -> u64 {
+        self.env
+            .var("EVICT_S")
+            .ok()
+            .and_then(|v| v.to_string().parse().ok())
+            .unwrap_or(7 * 86_400)
+    }
+
+    /// Set the sweep's alarm unless one is set.
+    async fn ensure_alarm(&self) -> Result<()> {
+        if self.alarm_set.get() {
+            return Ok(());
+        }
+        let storage = self.state.storage();
+        if storage.get_alarm().await?.is_none() {
+            storage
+                .set_alarm(logic::sweep_ms(self.evict_s()) as i64)
+                .await?;
+        }
+        self.alarm_set.set(true);
+        Ok(())
     }
 }
 

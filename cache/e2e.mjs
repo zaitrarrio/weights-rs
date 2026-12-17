@@ -4,7 +4,10 @@
 // short piece) byte for byte against the object; reads repeated until every
 // piece is stored; then the object is deleted from R2 and every range must
 // still come back whole from the shards alone. Bad signatures, expired
-// URLs, bad ranges and HEAD answer as they should.
+// URLs, bad ranges and HEAD answer as they should. Then eviction, on a second
+// `wrangler dev` whose pieces live 4 s (EVICT_S): a piece read every 2 s
+// outlives that, from the shards alone once R2 has lost the object; left
+// unread, the sweep deletes it and the object can no longer be served.
 import { spawn, execFileSync } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
@@ -15,15 +18,19 @@ import assert from "node:assert/strict";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PORT = 8787 + Math.floor(Math.random() * 1000);
+const PORT2 = PORT + 1000;
 const KEY = "secret-for-tests";
 const MIB = 1 << 20;
 const state = mkdtempSync(join(tmpdir(), "weights-cache-e2e-"));
+const state2 = mkdtempSync(join(tmpdir(), "weights-cache-e2e-evict-"));
 const wrangler = ["--yes", "wrangler@4"];
-const common = ["--config", join(here, "wrangler.toml"), "--persist-to", state];
+const config = ["--config", join(here, "wrangler.toml")];
+let common = [...config, "--persist-to", state];
 
 function sh(args) {
   return execFileSync("npx", [...wrangler, ...args, ...common], { cwd: here, stdio: ["ignore", "pipe", "pipe"] }).toString();
 }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 writeFileSync(join(here, ".dev.vars"), `SIGN_KEY=${KEY}\n`);
 const size = 5 * MIB + 12345; // 6 pieces, the last short
@@ -33,15 +40,29 @@ writeFileSync(file, data);
 const objKey = `e2e/${Date.now()}/w.safetensors`;
 sh(["r2", "object", "put", `fv-weights/${objKey}`, "--file", file, "--local"]);
 
-const dev = spawn(
-  "npx",
-  [...wrangler, "dev", "--port", String(PORT), "--var", "CHUNK_MIB:1", "--var", "SHARDS:4", ...common],
-  { cwd: here, stdio: ["ignore", "pipe", "pipe"] },
-);
 let log = "";
-dev.stdout.on("data", (d) => (log += d));
-dev.stderr.on("data", (d) => (log += d));
-const base = `http://127.0.0.1:${PORT}`;
+let base;
+function startDev(port, vars) {
+  const v = Object.entries(vars).flatMap(([k, x]) => ["--var", `${k}:${x}`]);
+  const d = spawn("npx", [...wrangler, "dev", "--port", String(port), ...v, ...common], {
+    cwd: here,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  d.stdout.on("data", (x) => (log += x));
+  d.stderr.on("data", (x) => (log += x));
+  base = `http://127.0.0.1:${port}`;
+  return d;
+}
+async function ready() {
+  for (let i = 0; ; i++) {
+    try {
+      if ((await fetch(`${base}/`)).status === 404) return;
+    } catch {}
+    if (i > 240) throw new Error(`wrangler dev did not start:\n${log}`);
+    await sleep(500);
+  }
+}
+let dev = startDev(PORT, { CHUNK_MIB: 1, SHARDS: 4 });
 
 function url(key, { exp = Math.floor(Date.now() / 1000) + 600, size: sz, etag, store, sig } = {}) {
   const msg = sz === undefined ? `GET\n${key}\n${exp}` : `GET\n${key}\n${exp}\n${sz}\n${etag}`;
@@ -57,6 +78,17 @@ async function get(u, range) {
   return { status: r.status, headers: r.headers, body: Buffer.from(await r.arrayBuffer()) };
 }
 
+/// Whether the whole object comes back right (false for an error, a cut
+/// body or other bytes).
+async function served(u, bytes) {
+  try {
+    const r = await get(u);
+    return r.status === 200 && r.body.equals(bytes);
+  } catch {
+    return false;
+  }
+}
+
 const ranges = [
   [0, size - 1],
   [0, 0],
@@ -68,13 +100,7 @@ const ranges = [
 ];
 
 try {
-  for (let i = 0; ; i++) {
-    try {
-      if ((await fetch(`${base}/`)).status === 404) break;
-    } catch {}
-    if (i > 240) throw new Error(`wrangler dev did not start:\n${log}`);
-    await new Promise((r) => setTimeout(r, 500));
-  }
+  await ready();
 
   if (process.env.E2E_DEBUG) console.error("ready");
   // The version through the bare signature (the Worker heads R2).
@@ -131,6 +157,36 @@ try {
   const lines = log.split("\n").filter((l) => l.includes("cache "));
   console.log(lines.slice(-6).join("\n"));
   console.log(`e2e: ok (${size} bytes, r2 / do, ${lines.length} responses)`);
+
+  // Eviction: a fresh store whose pieces live 4 s.
+  dev.kill("SIGINT");
+  common = [...config, "--persist-to", state2];
+  const small = randomBytes(3 * MIB + 7);
+  const file2 = join(state2, "obj2.bin");
+  writeFileSync(file2, small);
+  const key2 = `e2e/${Date.now()}/evict.safetensors`;
+  sh(["r2", "object", "put", `fv-weights/${key2}`, "--file", file2, "--local"]);
+  dev = startDev(PORT2, { CHUNK_MIB: 1, SHARDS: 2, EVICT_S: 4 });
+  await ready();
+  const e = (await get(url(key2), "bytes=0-0")).headers.get("etag");
+  const u2 = url(key2, { size: small.length, etag: e, store: "do" });
+  assert.ok(await served(u2, small), "evict: cold read");
+  assert.ok(await served(u2, small), "evict: second read");
+  sh(["r2", "object", "delete", `fv-weights/${key2}`, "--local"]);
+  // Read every 2 s for 10 s, past the 4 s lifetime and two sweeps: each read
+  // stamps the pieces, so they stay.
+  const t0 = Date.now();
+  while (Date.now() - t0 < 10_000) {
+    assert.ok(await served(u2, small), `evict: a piece read every 2 s went at ${Date.now() - t0} ms`);
+    await sleep(2000);
+  }
+  // Unread, they go at the first sweep after 4 s; any read would stamp them
+  // again, so none until 12 s (4 s of life and a 4 s sweep, with room).
+  const t1 = Date.now();
+  await sleep(12_000);
+  assert.ok(!(await served(u2, small)), "evict: pieces unread for 12 s are still served");
+  assert.match(log, /shard sweep: \d+ pieces unread/);
+  console.log(`e2e: eviction ok (gone within ${Math.round((Date.now() - t1) / 1000)} s of the last read)`);
 } catch (e) {
   console.error(log.split("\n").slice(-60).join("\n"));
   console.error(e);
@@ -138,6 +194,7 @@ try {
 } finally {
   dev.kill("SIGINT");
   rmSync(state, { recursive: true, force: true });
+  rmSync(state2, { recursive: true, force: true });
   rmSync(join(here, ".dev.vars"), { force: true });
   // wrangler's pipes would keep node waiting for it to exit.
   process.exit();

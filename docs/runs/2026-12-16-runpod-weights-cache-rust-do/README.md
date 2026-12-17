@@ -80,8 +80,8 @@ None reached a file. The tail recorded:
 - DO storage costs $0.20/GB-month against KV's $0.50, so a 144 GB H3 tree in shards is about
   $29/month.
 - A SQLite Durable Object holds up to 10 GB, so 64 shards hold about 640 GB.
-- Shards keep pieces until deleted: there is no TTL and no eviction yet. KV pieces expire after
-  7 days.
+- During this run the shards had no eviction. Since 2026-12-17 a shard drops pieces unread for
+  7 days, in a daily alarm. KV pieces expired after 7 days.
 - Limits of this run: one pod, one data centre, two files, and the hit counts from a sampled
   tail.
 

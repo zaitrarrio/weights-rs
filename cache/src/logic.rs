@@ -142,6 +142,19 @@ pub fn shard(object: &str, i: u64, shards: u64) -> u64 {
     u64::from_be_bytes(d[..8].try_into().unwrap()) % shards.max(1)
 }
 
+/// A shard keeps a piece until it goes `evict_s` seconds unread (7 days in
+/// `wrangler.toml`). Its alarm sweeps every `sweep_ms(evict_s)` (a day, or
+/// sooner when pieces live shorter), and a read stamps a piece's time only
+/// when its stamp is older than `touch_ms(evict_s)` (an hour, or an eighth of
+/// the lifetime), so a busy piece costs one row write an hour, not one a read.
+pub fn sweep_ms(evict_s: u64) -> u64 {
+    evict_s.clamp(1, 86_400) * 1000
+}
+
+pub fn touch_ms(evict_s: u64) -> u64 {
+    (evict_s * 1000 / 8).min(3_600_000)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,5 +266,20 @@ mod tests {
             seen.len()
         );
         assert_eq!(shard(&o, 7, 0), 0);
+    }
+
+    #[test]
+    fn eviction_timing() {
+        let week = 7 * 86_400;
+        assert_eq!(sweep_ms(week), 86_400_000);
+        assert_eq!(touch_ms(week), 3_600_000);
+        // A short lifetime (the e2e's) sweeps and stamps in step with it.
+        assert_eq!(sweep_ms(4), 4_000);
+        assert_eq!(touch_ms(4), 500);
+        assert_eq!(sweep_ms(0), 1_000);
+        // A piece read within its lifetime is always stamped before it ends.
+        for e in [4, 60, 3_600, week, 30 * 86_400] {
+            assert!(touch_ms(e) < e * 1000);
+        }
     }
 }

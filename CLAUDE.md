@@ -66,7 +66,11 @@ State and invariants only.
   against R2's 11.2-13.6, 10 GB in 6.2-6.9 against 7.8-8.6; the first read
   ~2× R2; the Worker without a store = R2 direct. A KV store (owner
   decision 2026-12-16: dropped, the shards kept) filled 52-63% after five
-  reads (2 writes per isolate). Shards have no eviction yet. The JS KV
+  reads (2 writes per isolate). Eviction: a shard drops a piece unread for
+  `EVICT_S` (7 days) with its rows, and rows of fills that never finished,
+  in an alarm every `logic::sweep_ms` (a day); a read stamps the piece
+  first (at most once per `logic::touch_ms`, an hour), so a sweep never
+  takes a piece being served; the e2e holds it at a 4 s life. The JS KV
   Worker before it: `docs/runs/2026-12-16-runpod-weights-kv-cache`.
 - Optional SHA-256 per item (`Item::sha256`, plan token `sha256=<64 hex>`
   after `SOURCE [SIZE] DEST`): the file is hashed after its last range and

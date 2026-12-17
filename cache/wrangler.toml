@@ -12,6 +12,8 @@ command = "worker-build --release"
 CHUNK_MIB = "16"
 # Durable Objects the pieces are spread over (store=do)
 SHARDS = "64"
+# A shard drops a piece unread this long (seconds; 7 days), swept daily
+EVICT_S = "604800"
 
 [[r2_buckets]]
 binding = "BUCKET"

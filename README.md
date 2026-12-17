@@ -145,7 +145,8 @@ fallback. `scripts/cache/plan.py PREFIX… --lines OUT` writes the plan
 (signed Worker URLs, presigned fallbacks; credentials stay off the box).
 Each URL is HMAC-signed and names the object's version. The Worker serves
 16 MiB pieces from 64 SQLite Durable Objects sharded by piece (`store=do`,
-the default), or straight from R2 (`store=r2`). Measurements:
+the default; a piece unread for 7 days is dropped), or straight from R2
+(`store=r2`). Measurements:
 `docs/runs/2026-12-16-runpod-weights-cache-rust-do`.
 
 ```
