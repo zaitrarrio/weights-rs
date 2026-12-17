@@ -104,7 +104,10 @@ State and invariants only.
   `target`), pinned staging slots with one stream each (a slot is reused
   after its stream syncs), `complete` waits for the item's copies. CLI
   `--gpu N [--no-disk] [--verify-gpu]`. `tests/cuda.rs` runs only where a
-  driver is installed. Not yet run on a GPU.
+  driver is installed. Run on an RTX PRO 6000 Server Edition
+  (`docs/runs/2026-12-17-runpod-pro6000-gpu-sink`): 90.47 GB from R2 into
+  VRAM byte-exact (26 / 26 SHA-256s from the GPU), no slower than disk on a
+  0.19 GB/s route; files on disk into VRAM at 8.5 GB/s (warm page cache).
 - Presigned GETs cannot be HEADed: sizes come from a `Range: bytes=0-0` GET
   (`Content-Range` total). A server that ignores ranges is read in one
   stream; with no `Content-Length`, to its end. A planned file within one

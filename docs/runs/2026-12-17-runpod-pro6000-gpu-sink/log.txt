@@ -1,0 +1,94 @@
+NVIDIA RTX PRO 6000 Blackwell Server Edition, 595.112.07, 600.00 W, 97887 MiB, 5, 16
+cpus 128 mem 1511G dc US-NC-3 disk 300G free
+weights 0.1.0
+== disk 14:52:11
+weights: 5.1 / 90.5 GB, 0.17 GB/s
+weights: 10.4 / 90.5 GB, 0.17 GB/s
+weights: 16.9 / 90.5 GB, 0.19 GB/s
+weights: 22.0 / 90.5 GB, 0.18 GB/s
+weights: 26.9 / 90.5 GB, 0.18 GB/s
+weights: 31.6 / 90.5 GB, 0.18 GB/s
+weights: 37.1 / 90.5 GB, 0.18 GB/s
+weights: 42.5 / 90.5 GB, 0.18 GB/s
+weights: 47.0 / 90.5 GB, 0.17 GB/s
+weights: 51.8 / 90.5 GB, 0.17 GB/s
+weights: 56.6 / 90.5 GB, 0.17 GB/s
+weights: 61.7 / 90.5 GB, 0.17 GB/s
+weights: 65.7 / 90.5 GB, 0.17 GB/s
+weights: 69.3 / 90.5 GB, 0.16 GB/s
+weights: 73.5 / 90.5 GB, 0.16 GB/s
+weights: 77.2 / 90.5 GB, 0.16 GB/s
+weights: 82.8 / 90.5 GB, 0.16 GB/s
+weights: 86.0 / 90.5 GB, 0.16 GB/s
+weights: 90.1 / 90.5 GB, 0.16 GB/s
+weights: 26 files (0 already complete), 90.47 GB moved of 90.47 GB in 578.8 s (0.16 GB/s), 14 slow GETs cut, 19 tail splits
+ROUND disk wall=578.8 exit=0
+0 MiB
+hashes: 26 of 26
+== gpu 15:01:57
+weights: 3.3 / 90.5 GB, 0.11 GB/s
+weights: 8.0 / 90.5 GB, 0.13 GB/s
+weights: 14.0 / 90.5 GB, 0.15 GB/s
+weights: 19.4 / 90.5 GB, 0.16 GB/s
+weights: 24.6 / 90.5 GB, 0.16 GB/s
+weights: 30.2 / 90.5 GB, 0.17 GB/s
+weights: 36.2 / 90.5 GB, 0.17 GB/s
+weights: 43.8 / 90.5 GB, 0.18 GB/s
+weights: 49.8 / 90.5 GB, 0.18 GB/s
+weights: 55.5 / 90.5 GB, 0.18 GB/s
+weights: 61.1 / 90.5 GB, 0.18 GB/s
+weights: 68.0 / 90.5 GB, 0.19 GB/s
+weights: 74.4 / 90.5 GB, 0.19 GB/s
+weights: 80.1 / 90.5 GB, 0.19 GB/s
+weights: 85.5 / 90.5 GB, 0.19 GB/s
+weights: 26 files (0 already complete), 90.47 GB moved of 90.47 GB in 480.1 s (0.19 GB/s), 13 slow GETs cut, 19 tail splits
+weights: GPU 0: 90.47 GB of files in device memory (0 fed from disk: 0.00 GB); 10.8 of 102.0 GB free
+ROUND gpu wall=480.8 exit=0
+0 MiB
+== gpu-sha 15:09:58
+weights: 6.8 / 90.5 GB, 0.22 GB/s
+weights: 12.4 / 90.5 GB, 0.21 GB/s
+weights: 17.6 / 90.5 GB, 0.19 GB/s
+weights: 23.6 / 90.5 GB, 0.20 GB/s
+weights: 29.8 / 90.5 GB, 0.20 GB/s
+weights: 37.2 / 90.5 GB, 0.21 GB/s
+weights: 42.7 / 90.5 GB, 0.20 GB/s
+weights: 48.2 / 90.5 GB, 0.20 GB/s
+weights: 53.6 / 90.5 GB, 0.20 GB/s
+weights: 58.7 / 90.5 GB, 0.20 GB/s
+weights: 64.6 / 90.5 GB, 0.20 GB/s
+weights: 70.1 / 90.5 GB, 0.19 GB/s
+weights: 75.1 / 90.5 GB, 0.19 GB/s
+weights: 80.3 / 90.5 GB, 0.19 GB/s
+weights: 85.8 / 90.5 GB, 0.19 GB/s
+weights: 26 files (0 already complete), 90.47 GB moved of 90.47 GB in 472.6 s (0.19 GB/s), 14 slow GETs cut, 50 tail splits
+weights: GPU 0: 90.47 GB of files in device memory (0 fed from disk: 0.00 GB); 10.8 of 102.0 GB free
+ROUND gpu-sha wall=473.2 exit=0
+0 MiB
+under /w/b: 0 files
+== gpu-disk 15:17:51
+weights: 4.8 / 90.5 GB, 0.15 GB/s
+weights: 9.7 / 90.5 GB, 0.16 GB/s
+weights: 14.3 / 90.5 GB, 0.16 GB/s
+weights: 20.0 / 90.5 GB, 0.17 GB/s
+weights: 26.6 / 90.5 GB, 0.18 GB/s
+weights: 32.6 / 90.5 GB, 0.18 GB/s
+weights: 38.6 / 90.5 GB, 0.18 GB/s
+weights: 43.6 / 90.5 GB, 0.18 GB/s
+weights: 49.4 / 90.5 GB, 0.18 GB/s
+weights: 56.3 / 90.5 GB, 0.19 GB/s
+weights: 61.8 / 90.5 GB, 0.19 GB/s
+weights: 68.0 / 90.5 GB, 0.19 GB/s
+weights: 74.1 / 90.5 GB, 0.19 GB/s
+weights: 80.4 / 90.5 GB, 0.19 GB/s
+weights: 87.9 / 90.5 GB, 0.19 GB/s
+weights: 26 files (0 already complete), 90.47 GB moved of 90.47 GB in 464.6 s (0.19 GB/s), 7 slow GETs cut, 21 tail splits
+weights: GPU 0: 90.47 GB of files in device memory (0 fed from disk: 0.00 GB), 26 SHA-256 read back and matched in 48.7 s; 10.8 of 102.0 GB free
+ROUND gpu-disk wall=514.0 exit=0
+0 MiB
+== disk-to-gpu 15:26:25
+weights: 26 files (26 already complete), 0.00 GB moved of 90.47 GB in 10.6 s (0.00 GB/s)
+weights: GPU 0: 90.47 GB of files in device memory (26 fed from disk: 90.47 GB), 26 SHA-256 read back and matched in 53.2 s; 10.8 of 102.0 GB free
+ROUND disk-to-gpu wall=64.4 exit=0
+0 MiB
+
