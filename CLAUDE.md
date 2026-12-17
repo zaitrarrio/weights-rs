@@ -44,6 +44,34 @@ State and invariants only.
   Cuts are not retries. The rule is fastvideo-rs's `r2-fetch.py` one
   (`docs/ops/r2-weights.md` there: 0.16-0.42 → 1.2-1.6 GB/s on R2).
   `a_trickling_get_is_cut_and_its_rest_fetched_again` holds it.
+- Optional fallback source per item (`Item::fallback`, plan token
+  `fallback=SOURCE`, a `trees` plan value `{"url", "fallback"}`, CLI
+  `--fallback`): when a fetch fails (a range out of retries, a probe, a
+  SHA-256 mismatch), the items not yet complete that have one are fetched
+  again from it, once, keeping their recorded ranges; the first source then
+  gets 3 attempts per range. For a cache with R2 behind it.
+- The cache Worker (`cache/`, Rust on workers-rs, its own crate outside the
+  workspace; deployed as `weights-cache`; `scripts/cache/plan.py` signs its
+  URLs with the R2 presigned GET as each file's fallback): HMAC-signed URLs
+  naming the object's version (no keys on boxes), 16 MiB pieces keyed by
+  key + etag, bytes only in the JS heap (wasm memory never shrinks and an
+  isolate has 128 MB). The store is `SHARDS` (64) SQLite Durable Objects by
+  piece hash (`store=do`, the default): 1 MiB rows, a piece whole only once
+  marked, the shard reads R2 on a miss and stores what it forwards;
+  `store=r2` passes R2 through, nothing stored. `cargo test` (pure parts)
+  and `node e2e.mjs` (wrangler dev, local R2 / DOs: every range again from
+  the shards alone after R2 loses the object). Measured
+  (`docs/runs/2026-12-16-runpod-weights-cache-rust-do`, RTX 4090 EU-RO-1,
+  `-j 64`): the shards ~95% filled after one read, then 6 GB in 4.7-5.7 s
+  against R2's 11.2-13.6, 10 GB in 6.2-6.9 against 7.8-8.6; the first read
+  ~2× R2; the Worker without a store = R2 direct. A KV store (owner
+  decision 2026-12-16: dropped, the shards kept) filled 52-63% after five
+  reads (2 writes per isolate). Eviction: a shard drops a piece unread for
+  `EVICT_S` (7 days) with its rows, and rows of fills that never finished,
+  in an alarm every `logic::sweep_ms` (a day); a read stamps the piece
+  first (at most once per `logic::touch_ms`, an hour), so a sweep never
+  takes a piece being served; the e2e holds it at a 4 s life. The JS KV
+  Worker before it: `docs/runs/2026-12-16-runpod-weights-kv-cache`.
 - Optional SHA-256 per item (`Item::sha256`, plan token `sha256=<64 hex>`
   after `SOURCE [SIZE] DEST`): the file is hashed after its last range and
   before the rename; a mismatch removes `DEST.part` and `DEST.part.done` and

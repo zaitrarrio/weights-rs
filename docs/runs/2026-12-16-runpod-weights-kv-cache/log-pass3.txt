@@ -1,0 +1,27 @@
+NVIDIA GeForce RTX 4090, 595.112.13
+cpus 48 mem 251G dc EU-RO-1
+weights 0.1.0
+20:13:17 cold-r2 r0 j64: rc=0 19.6s weights: /data/w/out.safetensors range 139: cut a slow GET (0.39 MB/s after 7.2 s (recent ranges 42 MB/s)), 2826240 bytes in, 1368064 to go; fetching the rest again|weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 19.6 s (0.51 GB/s), 1 slow GETs cut, 22 tail splits
+20:13:44 cold-cache-1st r0 j64: rc=0 27.5s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 27.5 s (0.36 GB/s), 81 tail splits
+20:14:00 cold-cache-2nd r0 j64: rc=0 15.5s weights: /data/w/out.safetensors range 6: cut a slow GET (0.40 MB/s after 4.4 s (recent ranges 9 MB/s)), 1777664 bytes in, 3428434 to go; fetching the rest again|weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 15.5 s (0.64 GB/s), 1 slow GETs cut, 71 tail splits
+20:14:16 warm-r2 r0 j32: rc=0 16.3s weights: /data/w/out.safetensors range 78: cut a slow GET (0.21 MB/s after 4.2 s (recent ranges 30 MB/s)), 871824 bytes in, 3322480 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 16.3 s (0.37 GB/s), 3 slow GETs cut, 30 tail splits
+20:14:24 warm-cache r0 j32: rc=0 7.9s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 7.9 s (0.75 GB/s), 23 tail splits
+20:14:37 warm-r2 r0 j64: rc=0 13.0s weights: /data/w/out.safetensors range 67: cut a slow GET (0.15 MB/s after 7.0 s (recent ranges 38 MB/s)), 1056768 bytes in, 3137536 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 13.0 s (0.46 GB/s), 4 slow GETs cut, 44 tail splits
+20:14:46 warm-cache r0 j64: rc=0 8.9s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 8.9 s (0.67 GB/s), 46 tail splits
+20:15:03 warm-r2 r1 j32: rc=0 16.7s weights: /data/w/out.safetensors range 72: cut a slow GET (0.49 MB/s after 6.7 s (recent ranges 33 MB/s)), 3240887 bytes in, 953417 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 16.7 s (0.36 GB/s), 3 slow GETs cut, 24 tail splits
+20:15:11 warm-cache r1 j32: rc=0 7.8s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 7.8 s (0.76 GB/s), 16 tail splits
+20:15:29 warm-r2 r1 j64: rc=0 18.6s weights: /data/w/out.safetensors range 17: cut a slow GET (0.49 MB/s after 4.1 s (recent ranges 30 MB/s)), 2031616 bytes in, 1391000 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 18.6 s (0.32 GB/s), 8 slow GETs cut, 44 tail splits
+20:15:38 warm-cache r1 j64: rc=0 9.0s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 9.0 s (0.66 GB/s), 47 tail splits
+20:15:58 warm-r2 r2 j32: rc=0 19.2s weights: /data/w/out.safetensors range 74: cut a slow GET (0.11 MB/s after 9.4 s (recent ranges 28 MB/s)), 1056768 bytes in, 3137536 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 19.2 s (0.31 GB/s), 12 slow GETs cut, 31 tail splits
+20:16:06 warm-cache r2 j32: rc=0 8.4s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 8.4 s (0.71 GB/s), 23 tail splits
+20:16:19 warm-r2 r2 j64: rc=0 13.3s weights: /data/w/out.safetensors range 78: cut a slow GET (0.20 MB/s after 6.9 s (recent ranges 40 MB/s)), 1384448 bytes in, 2809856 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 13.3 s (0.45 GB/s), 3 slow GETs cut, 28 tail splits
+20:16:29 warm-cache r2 j64: rc=0 9.8s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 9.8 s (0.61 GB/s), 32 tail splits
+20:16:45 warm-r2 r3 j32: rc=0 15.9s weights: /data/w/out.safetensors range 81: cut a slow GET (0.32 MB/s after 6.3 s (recent ranges 43 MB/s)), 2039808 bytes in, 2154496 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 15.9 s (0.37 GB/s), 5 slow GETs cut, 17 tail splits
+20:16:53 warm-cache r3 j32: rc=0 8.0s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 8.0 s (0.75 GB/s), 16 tail splits
+20:17:12 warm-r2 r3 j64: rc=0 19.0s weights: /data/w/out.safetensors range 78: cut a slow GET (0.25 MB/s after 11.5 s (recent ranges 21 MB/s)), 2891776 bytes in, 1302528 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 19.0 s (0.31 GB/s), 3 slow GETs cut, 34 tail splits
+20:17:22 warm-cache r3 j64: rc=0 9.6s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 9.6 s (0.62 GB/s), 49 tail splits
+20:17:38 warm-r2 r4 j32: rc=0 16.4s weights: /data/w/out.safetensors range 64: cut a slow GET (0.18 MB/s after 7.7 s (recent ranges 33 MB/s)), 1384448 bytes in, 2809856 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 16.4 s (0.36 GB/s), 4 slow GETs cut, 16 tail splits
+20:17:46 warm-cache r4 j32: rc=0 7.8s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 7.8 s (0.77 GB/s), 15 tail splits
+20:17:58 warm-r2 r4 j64: rc=0 12.1s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 12.1 s (0.49 GB/s), 30 tail splits
+20:18:08 warm-cache r4 j64: rc=0 9.5s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 9.5 s (0.63 GB/s), 28 tail splits
+20:18:08 DONE

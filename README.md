@@ -48,8 +48,8 @@ cargo install --git https://github.com/zaitrarrio/weights-rs weights-cli
 ```
 
 ```bash
-weights get URL_OR_PATH DEST [--size N] [--sha256 HEX]
-weights plan PLAN [--root DIR]          # lines: SOURCE [SIZE] DEST [sha256=HEX]; "-" reads stdin
+weights get URL_OR_PATH DEST [--size N] [--sha256 HEX] [--fallback URL_OR_PATH]
+weights plan PLAN [--root DIR]          # lines: SOURCE [SIZE] DEST [sha256=HEX] [fallback=SOURCE]; "-" reads stdin
 weights copy PATH... --from ROOT --to DIR
 ```
 
@@ -60,6 +60,12 @@ A plan line is `SOURCE DEST` or `SOURCE SIZE DEST`, optionally followed by
 https://r2.example/w/model.safetensors?X-Amz-Signature=… 26843545600 w/model.safetensors sha256=9f86d0…
 /runpod-volume/w/config.json w/config.json
 ```
+
+`fallback=SOURCE` names a second source of the same bytes (e.g. the R2
+presigned GET behind a cache). When the transfer fails (a range out of retries,
+a probe, a SHA-256 mismatch), files not yet complete that have one are
+fetched again from it, keeping the ranges already recorded. The first source
+then gets 3 attempts per range, not `--retries`.
 
 Options for every subcommand:
 - `-j` concurrent ranges (32);
@@ -118,6 +124,8 @@ weights::fetch(&[item], &opts)?;
   does not allow a HEAD.
 - **Verification:** `Item::sha256`; a destination already at its size is
   skipped without hashing.
+- **Fallbacks:** `Item::fallback` (`with_fallback`); `Stats::fallbacks` counts
+  the files fetched again from theirs, and `Event::Fallback` reports each.
 - **Headers:** `Options::headers` (`Headers::add` / `add_line`); `Debug`
   prints the names only.
 - **Progress and cancel:** `Options::on_event` gets an `Event` per recorded
@@ -128,3 +136,22 @@ weights::fetch(&[item], &opts)?;
   signatures and tokens stay out of logs.
 - **Proxies:** HTTP(S) goes through the environment's proxy unless
   `NO_PROXY` matches the host.
+
+## The cache Worker (`cache/`)
+
+A Cloudflare Worker in Rust (workers-rs) that serves R2 objects through a
+cache, for `weights` to read with the R2 presigned GET as each file's
+fallback. `scripts/cache/plan.py PREFIX… --lines OUT` writes the plan
+(signed Worker URLs, presigned fallbacks; credentials stay off the box).
+Each URL is HMAC-signed and names the object's version. The Worker serves
+16 MiB pieces from 64 SQLite Durable Objects sharded by piece (`store=do`,
+the default; a piece unread for 7 days is dropped), or straight from R2
+(`store=r2`). Measurements:
+`docs/runs/2026-12-16-runpod-weights-cache-rust-do`.
+
+```
+cd cache
+cargo test                      # signatures, ranges, pieces, shards
+worker-build --release && node e2e.mjs   # wrangler dev with local R2 / DOs
+npx wrangler@4 secret put SIGN_KEY && npx wrangler@4 deploy
+```

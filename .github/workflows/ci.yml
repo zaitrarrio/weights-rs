@@ -31,3 +31,22 @@ jobs:
         with:
           name: weights-x86_64-linux
           path: weights-x86_64-linux
+  cache:
+    # The cache Worker (cache/): unit tests natively, then the wasm build
+    # under wrangler dev with local R2 / KV / Durable Objects (e2e.mjs).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup target add wasm32-unknown-unknown
+      - run: cargo install worker-build --version 0.9.0 --locked
+      - working-directory: cache
+        run: |
+          cargo fmt --check
+          cargo clippy --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --tests -- -D warnings
+          cargo test
+          worker-build --release
+          node e2e.mjs

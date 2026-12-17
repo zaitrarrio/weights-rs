@@ -1,0 +1,34 @@
+NVIDIA GeForce RTX 4090, 595.112.13
+cpus 32 mem 124G dc EU-RO-1
+weights 0.1.0
+21:26:23 tr r2 r0: rc=0 12.0s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 12.0 s (0.50 GB/s), 75 tail splits
+21:26:47 tr wr2 r0: rc=0 12.4s ights: /data/w/diffusion_pytorch_model.safetensors range 66: cut a slow GET (0.33 MB/s after 4.2 s (recent ranges 15 MB/s)), 1395011 bytes in, 2799293 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 12.4 s (0.48 GB/s), 1 slow GETs cut, 67 tail splits
+21:27:17 tr wkv r1: rc=0 17.9s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 17.9 s (0.33 GB/s), 94 tail splits
+21:27:48 tr wkv r2: rc=0 19.8s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 19.8 s (0.30 GB/s), 82 tail splits
+21:28:11 tr wkv r3: rc=0 11.6s weights: /data/w/diffusion_pytorch_model.safetensors range 75: cut a slow GET (0.09 MB/s after 4.2 s (recent ranges 6 MB/s)), 389441 bytes in, 4019473 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 11.6 s (0.51 GB/s), 1 slow GETs cut, 76 tail splits
+21:28:40 tr wdo r1: rc=0 18.1s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 18.1 s (0.33 GB/s), 90 tail splits
+21:28:57 tr wdo r2: rc=0 5.7s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 5.7 s (1.05 GB/s), 36 tail splits
+21:29:13 tr wdo r3: rc=0 5.4s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 5.4 s (1.11 GB/s), 38 tail splits
+21:29:37 tr r2 r9: rc=0 12.7s ights: /data/w/diffusion_pytorch_model.safetensors range 74: cut a slow GET (0.36 MB/s after 8.4 s (recent ranges 30 MB/s)), 3022848 bytes in, 1171456 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 12.7 s (0.47 GB/s), 2 slow GETs cut, 43 tail splits
+21:30:05 l2 r2 r0: rc=0 8.6s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 8.6 s (1.16 GB/s), 16 tail splits
+21:30:31 l2 wr2 r0: rc=0 7.8s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 7.8 s (1.29 GB/s), 7 tail splits
+21:31:14 l2 wkv r1: rc=0 23.9s weights: /data/w/longlive2-5b.safetensors range 110 attempt 1: GET <url> ConnectionFailed|weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 23.9 s (0.42 GB/s), 82 tail splits
+21:31:43 l2 wkv r2: rc=0 10.5s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 10.5 s (0.95 GB/s), 76 tail splits
+21:32:12 l2 wkv r3: rc=0 10.7s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 10.7 s (0.93 GB/s), 102 tail splits
+21:32:55 l2 wdo r1: rc=0 23.7s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 23.7 s (0.42 GB/s), 87 tail splits
+21:33:20 l2 wdo r2: rc=0 6.7s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 6.7 s (1.49 GB/s), 31 tail splits
+21:33:45 l2 wdo r3: rc=0 6.3s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 6.3 s (1.58 GB/s), 41 tail splits
+21:34:13 l2 r2 r9: rc=0 8.6s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 8.6 s (1.16 GB/s), 29 tail splits
+21:34:37 tr r2 r10: rc=0 13.6s weights: /data/w/diffusion_pytorch_model.safetensors range 0: cut a slow GET (1.22 MB/s after 5.4 s (recent ranges 11 MB/s)), 6526568 bytes in, 343334 to go; fetching the rest again|weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 13.6 s (0.44 GB/s), 1 slow GETs cut, 76 tail splits
+21:35:07 tr wkv r10: rc=0 18.4s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 18.4 s (0.32 GB/s), 84 tail splits
+21:35:23 tr wdo r10: rc=0 4.7s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 4.7 s (1.28 GB/s), 37 tail splits
+21:35:50 l2 r2 r10: rc=0 7.8s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 7.8 s (1.28 GB/s), 13 tail splits
+21:36:19 l2 wkv r10: rc=0 10.7s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 10.7 s (0.93 GB/s), 105 tail splits
+21:36:45 l2 wdo r10: rc=0 6.9s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 6.9 s (1.46 GB/s), 52 tail splits
+21:37:07 tr r2 r11: rc=0 11.2s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 11.2 s (0.53 GB/s), 56 tail splits
+21:37:25 tr wkv r11: rc=0 6.1s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 6.1 s (0.98 GB/s), 67 tail splits
+21:37:41 tr wdo r11: rc=0 4.8s weights: 1 files (0 already complete), 5.96 GB moved of 5.96 GB in 4.8 s (1.24 GB/s), 30 tail splits
+21:38:08 l2 r2 r11: rc=0 8.3s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 8.3 s (1.20 GB/s), 16 tail splits
+21:38:37 l2 wkv r11: rc=0 10.8s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 10.8 s (0.93 GB/s), 105 tail splits
+21:39:02 l2 wdo r11: rc=0 6.2s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 6.2 s (1.61 GB/s), 46 tail splits
+21:39:02 DONE

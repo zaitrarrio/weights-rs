@@ -1,0 +1,12 @@
+NVIDIA GeForce RTX 4090, 595.112.07
+cpus 32 mem 187G dc EU-RO-1
+weights 0.1.0
+20:20:53 cold-r2 r0 j64: rc=0 34.4s weights: /data/w/out.safetensors range 3: cut a slow GET (0.21 MB/s after 20.3 s (recent ranges 1 MB/s)), 4194304 bytes in, 0 to go; fetching the rest again|weights: 1 files (0 already complete), 4.94 GB moved of 4.94 GB in 34.4 s (0.14 GB/s), 2 slow GETs cut, 100 tail splits
+20:21:08 cold-cache-1 r0 j64: rc=0 5.8s weights: 1 files (0 already complete), 4.94 GB moved of 4.94 GB in 5.8 s (0.85 GB/s), 40 tail splits
+20:21:23 cold-cache-2 r0 j64: rc=0 5.6s weights: 1 files (0 already complete), 4.94 GB moved of 4.94 GB in 5.6 s (0.88 GB/s), 52 tail splits
+20:21:38 cold-cache-3 r0 j64: rc=0 5.2s weights: 1 files (0 already complete), 4.94 GB moved of 4.94 GB in 5.2 s (0.96 GB/s), 45 tail splits
+20:22:12 cold-r2 r0 j64: rc=0 14.5s weights: /data/w/out.safetensors range 142: cut a slow GET (1.38 MB/s after 4.0 s (recent ranges 26 MB/s)), 5513216 bytes in, 2552662 to go; fetching the rest again|weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 14.5 s (0.69 GB/s), 3 slow GETs cut, 25 tail splits
+20:23:10 cold-cache-1 r0 j64: rc=0 39.7s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 39.7 s (0.25 GB/s), 92 tail splits
+20:24:04 cold-cache-2 r0 j64: rc=0 34.0s weights: /data/w/out.safetensors range 116: cut a slow GET (0.34 MB/s after 4.1 s (recent ranges 8 MB/s)), 1406514 bytes in, 4134241 to go; fetching the rest again|weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 34.0 s (0.29 GB/s), 1 slow GETs cut, 73 tail splits
+20:24:45 cold-cache-3 r0 j64: rc=0 21.6s weights: 1 files (0 already complete), 10.00 GB moved of 10.00 GB in 21.6 s (0.46 GB/s), 78 tail splits
+20:24:45 DONE

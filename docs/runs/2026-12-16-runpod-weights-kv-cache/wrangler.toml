@@ -1,0 +1,24 @@
+# weights-cache: the read-through KV cache in front of fv-weights (worker.js).
+# Deploy: cd cache && npx wrangler@4 deploy; secret: npx wrangler@4 secret put SIGN_KEY
+name = "weights-cache"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+CHUNK_MIB = "16"
+TTL_DAYS = "7"
+# KV writes in flight per isolate (each holds a 16 MiB piece)
+FILLS = "2"
+
+[[r2_buckets]]
+binding = "BUCKET"
+bucket_name = "fv-weights"
+
+[[kv_namespaces]]
+binding = "CACHE"
+# created with `npx wrangler@4 kv namespace create weights-cache`
+id = "<deleted namespace>"
+
+[observability]
+enabled = true
