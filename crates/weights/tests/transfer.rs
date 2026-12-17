@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use weights::{Event, Headers, Item, Options, Source, fetch, plan_items, tree_items};
+use weights::{Event, Headers, Item, MemSink, Options, Source, fetch, plan_items, tree_items};
 
 fn data(n: usize, seed: u64) -> Vec<u8> {
     let mut x = seed
@@ -1062,4 +1062,186 @@ fn a_fallback_keeps_the_ranges_the_cache_recorded() {
         8,
         "a size probe and seven ranges"
     );
+}
+
+fn with_sink(mut o: Options, sink: &Arc<MemSink>, disk: bool) -> Options {
+    o.sink = Some(sink.clone());
+    o.disk = disk;
+    o
+}
+
+#[test]
+fn a_sink_gets_every_byte_beside_the_files() {
+    let (a, b, c) = (data(3_000_017, 51), data(70_001, 52), Vec::new());
+    let s = serve(
+        vec![
+            ("a.bin", a.clone()),
+            ("b.bin", b.clone()),
+            ("c.bin", c.clone()),
+        ],
+        Mode::Ranges,
+    );
+    let d = tmp("sink-disk");
+    // a.bin's size is probed; c.bin is empty (the test server cannot serve it a range).
+    let sizes = [None, Some(b.len() as u64), Some(0)];
+    let items: Vec<Item> = ["a.bin", "b.bin", "c.bin"]
+        .iter()
+        .zip(sizes)
+        .map(|(n, z)| Item::new(Source::Url(format!("{}/{n}", s.url)), d.join(n), z))
+        .collect();
+    let sink = Arc::new(MemSink::new());
+    let st = fetch(&items, &with_sink(opts(256 << 10, 8), &sink, true)).unwrap();
+    for (i, (n, body)) in [("a.bin", &a), ("b.bin", &b), ("c.bin", &c)]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(&std::fs::read(d.join(n)).unwrap(), *body);
+        assert_eq!(&sink.get(i).unwrap(), *body, "{n} in the sink");
+    }
+    let mut done = sink.completed();
+    done.sort();
+    assert_eq!(done, vec![0, 1, 2]);
+    assert_eq!(
+        (st.moved_bytes, st.fed_bytes),
+        ((a.len() + b.len()) as u64, 0)
+    );
+}
+
+#[test]
+fn with_disk_off_nothing_lands_under_dest_and_the_sha256_is_read_back_from_the_sink() {
+    let chunk = 1 << 20;
+    let body = data(16 * chunk, 53);
+    // A trickling range: the tail split and its pieces must land in the sink too.
+    let s = serve(vec![("big.bin", body.clone())], Mode::Trickle(12 * chunk));
+    let d = tmp("sink-nodisk");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/big.bin", s.url)),
+            d.join("big.bin"),
+            Some(body.len() as u64),
+        )
+        .with_sha256(sha(&body)),
+    ];
+    let sink = Arc::new(MemSink::new());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut o = with_sink(opts(chunk as u64, 4), &sink, false);
+    let ev = events.clone();
+    o.on_event = Some(Arc::new(move |e| ev.lock().unwrap().push(e)));
+    let st = fetch(&items, &o).unwrap();
+    assert_eq!(sink.get(0).unwrap(), body);
+    assert!(st.splits >= 1, "{st:?}");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0, "nothing on disk");
+    let ev = events.lock().unwrap();
+    assert!(ev.contains(&Event::Verifying { item: 0 }) && ev.contains(&Event::Done { item: 0 }));
+    let ranges: u64 = ev
+        .iter()
+        .filter_map(|e| match e {
+            Event::Range { bytes, .. } => Some(*bytes),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(ranges, body.len() as u64);
+
+    // A wrong hash fails the item, still without touching the disk.
+    let bad = vec![items[0].clone().with_sha256("0".repeat(64))];
+    let e = fetch(
+        &bad,
+        &with_sink(opts(chunk as u64, 4), &Arc::new(MemSink::new()), false),
+    )
+    .unwrap_err();
+    assert!(format!("{e:#}").contains("sha256"), "{e:#}");
+    assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+}
+
+#[test]
+fn a_complete_file_and_recorded_ranges_are_fed_from_disk_into_the_sink() {
+    let (a, b) = (data(1_000_000, 54), data(500_000, 55));
+    let s = serve(
+        vec![("a.bin", a.clone()), ("b.bin", b.clone())],
+        Mode::Ranges,
+    );
+    let d = tmp("sink-feed");
+    let chunk = 100_000usize;
+    // b.bin is complete; a.bin has ranges 1 and 4 recorded.
+    std::fs::write(d.join("b.bin"), &b).unwrap();
+    let mut part = vec![0u8; a.len()];
+    for i in [1usize, 4] {
+        part[i * chunk..(i + 1) * chunk].copy_from_slice(&a[i * chunk..(i + 1) * chunk]);
+    }
+    std::fs::write(d.join("a.bin.part"), &part).unwrap();
+    std::fs::write(d.join("a.bin.part.done"), "1\n4\n").unwrap();
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/a.bin", s.url)),
+            d.join("a.bin"),
+            Some(a.len() as u64),
+        )
+        .with_sha256(sha(&a)),
+        Item::new(
+            Source::Url(format!("{}/b.bin", s.url)),
+            d.join("b.bin"),
+            Some(b.len() as u64),
+        ),
+    ];
+    let sink = Arc::new(MemSink::new());
+    let ranges = Arc::new(Mutex::new(0u64));
+    let mut o = with_sink(opts(chunk as u64, 3), &sink, true);
+    let r = ranges.clone();
+    o.on_event = Some(Arc::new(move |e| {
+        if let Event::Range { bytes, .. } = e {
+            *r.lock().unwrap() += bytes;
+        }
+    }));
+    let before = s.requests.load(Ordering::SeqCst);
+    let st = fetch(&items, &o).unwrap();
+    assert_eq!(std::fs::read(d.join("a.bin")).unwrap(), a);
+    assert_eq!(sink.get(0).unwrap(), a);
+    assert_eq!(sink.get(1).unwrap(), b);
+    assert_eq!(st.skipped, 1);
+    assert_eq!(
+        st.moved_bytes,
+        8 * chunk as u64,
+        "only a.bin's missing ranges"
+    );
+    assert_eq!(st.fed_bytes, (2 * chunk + b.len()) as u64);
+    assert_eq!(
+        *ranges.lock().unwrap(),
+        8 * chunk as u64,
+        "fed ranges are not reported"
+    );
+    assert_eq!(
+        s.requests.load(Ordering::SeqCst) - before,
+        9,
+        "a.bin's probe and its 8 missing ranges; nothing for b.bin"
+    );
+}
+
+#[test]
+fn a_broken_stream_without_ranges_lands_whole_in_a_sink_with_disk_off() {
+    let body = data(3 << 20, 56);
+    let s = serve(vec![("w.bin", body.clone())], Mode::NoRangesBreakAt(2));
+    let d = tmp("sink-noranges");
+    let items = vec![
+        Item::new(
+            Source::Url(format!("{}/w.bin", s.url)),
+            d.join("w.bin"),
+            Some(body.len() as u64),
+        )
+        .with_sha256(sha(&body)),
+    ];
+    let sink = Arc::new(MemSink::new());
+    fetch(&items, &with_sink(opts(1 << 20, 4), &sink, false)).unwrap();
+    assert_eq!(sink.get(0).unwrap(), body);
+    assert!(!d.join("w.bin").exists());
+}
+
+#[test]
+fn disk_off_without_a_sink_is_refused() {
+    let d = tmp("nodisk-nosink");
+    let items = vec![Item::new(Source::Path(d.join("x")), d.join("y"), Some(1))];
+    let o = Options {
+        disk: false,
+        ..opts(1 << 20, 1)
+    };
+    assert!(format!("{:#}", fetch(&items, &o).unwrap_err()).contains("needs a sink"));
 }

@@ -13,10 +13,18 @@
 //! slowest ranges in flight (`--no-split`: off). `-H 'Name: value'` adds a header to every HTTP request.
 //! A fallback source (e.g. the R2 presigned GET behind a cache) takes over a
 //! file the first source failed.
+//!
+//! `--gpu N` also copies every file into device N's memory as it arrives
+//! (pinned staging, asynchronous copies; files already on disk are read into
+//! it); `--no-disk` then writes nothing under DEST, and `--verify-gpu` reads
+//! each file with a SHA-256 back from the GPU and checks it.
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use weights::cuda::CudaSink;
 use weights::{Headers, Item, Options, Source, Stats};
 
 #[derive(Parser)]
@@ -60,6 +68,15 @@ struct Opts {
     /// An extra HTTP request header, `Name: value` (repeatable; never logged).
     #[arg(short = 'H', long = "header", global = true)]
     headers: Vec<String>,
+    /// Also copy every file into this CUDA device's memory as it arrives.
+    #[arg(long, global = true)]
+    gpu: Option<i32>,
+    /// With --gpu: write nothing to disk (no .part, no resume).
+    #[arg(long, global = true, requires = "gpu")]
+    no_disk: bool,
+    /// With --gpu: read every file that has a SHA-256 back from the GPU and check it.
+    #[arg(long, global = true, requires = "gpu")]
+    verify_gpu: bool,
 }
 
 #[derive(Subcommand)]
@@ -111,8 +128,22 @@ fn main() -> Result<()> {
         slow_after_s: cli.opts.slow_after,
         split_tail: !cli.opts.no_split,
         headers,
+        disk: !cli.opts.no_disk,
         ..Options::default()
     };
+    let gpu = match cli.opts.gpu {
+        Some(dev) => {
+            // One 4 MiB pinned slot per worker, and as many again for the
+            // copies still in flight.
+            let block = ((opts.chunk / 16).clamp(64 << 10, 4 << 20)) as usize;
+            Some(Arc::new(CudaSink::new(dev, 2 * opts.jobs.max(1), block)?))
+        }
+        None => None,
+    };
+    let mut opts = opts;
+    if let Some(g) = &gpu {
+        opts.sink = Some(g.clone());
+    }
     let items: Vec<Item> = match cli.cmd {
         Cmd::Get {
             src,
@@ -149,5 +180,43 @@ fn main() -> Result<()> {
         .map(|(n, w)| format!(", {n} {w}"))
         .collect::<String>()
     );
+    if let Some(g) = &gpu {
+        let t = Instant::now();
+        let mut held = 0u64;
+        let mut checked = 0usize;
+        for (i, it) in items.iter().enumerate() {
+            let Some(b) = g.buffer(i) else { continue };
+            held += b.len;
+            if let (true, Some(want)) = (cli.opts.verify_gpu, &it.sha256) {
+                let got = weights::sha256_sink(g.as_ref(), i, b.len)?;
+                if !got.eq_ignore_ascii_case(want) {
+                    bail!(
+                        "{}: sha256 on the GPU {got}, expected {want}",
+                        it.dest.display()
+                    );
+                }
+                checked += 1;
+            }
+        }
+        let (free, total) = g.mem_info()?;
+        eprintln!(
+            "weights: GPU {}: {:.2} GB of files in device memory ({} fed from disk: {:.2} GB){}; \
+             {:.1} of {:.1} GB free",
+            cli.opts.gpu.unwrap_or(0),
+            held as f64 / 1e9,
+            s.skipped,
+            s.fed_bytes as f64 / 1e9,
+            if cli.opts.verify_gpu {
+                format!(
+                    ", {checked} SHA-256 read back and matched in {:.1} s",
+                    t.elapsed().as_secs_f64()
+                )
+            } else {
+                String::new()
+            },
+            free as f64 / 1e9,
+            total as f64 / 1e9
+        );
+    }
     Ok(())
 }

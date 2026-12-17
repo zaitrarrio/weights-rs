@@ -31,6 +31,10 @@
 //! lists a local directory tree; [`hf::items`] lists a Hugging Face repo.
 //! [`local_state`] and [`check_space`] report what a fetch would do without
 //! touching the network.
+//!
+//! A [`Sink`] ([`Options::sink`]) receives every block as it is written, e.g.
+//! [`cuda::CudaSink`] into GPU memory; with [`Options::disk`] off nothing is
+//! written under `DEST` at all.
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
@@ -44,8 +48,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub mod cuda;
 pub mod hf;
+pub mod sink;
 pub mod trees;
+
+pub use sink::{MemSink, Sink};
 
 /// Where an item's bytes come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,6 +247,16 @@ pub struct Options {
     /// Refuse to start when a filesystem lacks the room for the bytes still
     /// missing ([`check_space`]), instead of failing with ENOSPC midway.
     pub space_check: bool,
+    /// Every block also goes to this sink, at its offset in its file. Files
+    /// already complete at their destination, and ranges an earlier run
+    /// recorded, are read from disk into it, so it ends up holding every byte
+    /// of every item.
+    pub sink: Option<Arc<dyn Sink>>,
+    /// Write `DEST.part` and rename it (the default). Off (only with a sink):
+    /// nothing is written under `DEST`, no range is recorded (a rerun fetches
+    /// everything again), and an item's SHA-256 is checked by reading the
+    /// sink back.
+    pub disk: bool,
 }
 
 impl Default for Options {
@@ -255,6 +273,8 @@ impl Default for Options {
             cancel: None,
             on_event: None,
             space_check: true,
+            sink: None,
+            disk: true,
         }
     }
 }
@@ -273,6 +293,8 @@ impl fmt::Debug for Options {
             .field("cancel", &self.cancel)
             .field("on_event", &self.on_event.as_ref().map(|_| "Fn"))
             .field("space_check", &self.space_check)
+            .field("sink", &self.sink.as_ref().map(|_| "Sink"))
+            .field("disk", &self.disk)
             .finish()
     }
 }
@@ -302,6 +324,9 @@ pub struct Stats {
     pub total_bytes: u64,
     /// Bytes moved by this call (resumed ranges excluded).
     pub moved_bytes: u64,
+    /// Bytes read from disk into [`Options::sink`]: files already complete
+    /// and ranges an earlier run recorded.
+    pub fed_bytes: u64,
     pub seconds: f64,
     /// GETs the straggler watchdog cut.
     pub slow_restarts: u64,
@@ -644,9 +669,26 @@ struct FileState {
     ranges_ignored: AtomicBool,
     part: PathBuf,
     done_path: PathBuf,
-    file: File,
-    done_log: Mutex<File>,
+    /// `DEST.part`, open for writing (`None`: disk off, or the item is
+    /// already complete at its destination and only fed to the sink).
+    file: Option<File>,
+    done_log: Option<Mutex<File>>,
+    /// The item was complete at `DEST`: its ranges are read from there into
+    /// the sink; nothing is written, hashed or renamed.
+    present: bool,
+    /// Ranges (incomplete pieces included) not yet in.
     remaining: AtomicU64,
+}
+
+impl FileState {
+    /// Where ranges marked `local` are read from.
+    fn local_src(&self) -> &Path {
+        if self.present {
+            &self.item.dest
+        } else {
+            &self.part
+        }
+    }
 }
 
 struct Job {
@@ -654,6 +696,8 @@ struct Job {
     index: u64,
     offset: u64,
     len: u64,
+    /// Already on disk: read from it into the sink only.
+    local: bool,
 }
 
 /// `DEST.part` and `DEST.part.done`.
@@ -740,7 +784,12 @@ fn fetch_pass(items: &[Item], opts: &Options) -> Result<Stats> {
             (None, None) => unreachable!("probe_all probes every item without a size"),
         });
     }
-    if opts.space_check {
+    let sink = opts.sink.clone();
+    let disk = opts.disk;
+    if !disk && sink.is_none() {
+        bail!("disk off needs a sink");
+    }
+    if opts.space_check && disk {
         let known: Vec<Item> = items
             .iter()
             .zip(&sized)
@@ -754,45 +803,60 @@ fn fetch_pass(items: &[Item], opts: &Options) -> Result<Stats> {
     for (index, (item, (size, ranges, probed))) in items.iter().zip(sized).enumerate() {
         stats.total_bytes += size.unwrap_or(0);
         let size = size.unwrap_or(u64::MAX);
-        if size != u64::MAX
-            && std::fs::metadata(&item.dest).is_ok_and(|m| m.is_file() && m.len() == size)
-        {
+        let present = size != u64::MAX
+            && std::fs::metadata(&item.dest).is_ok_and(|m| m.is_file() && m.len() == size);
+        if present {
             stats.skipped += 1;
-            continue;
-        }
-        if let Some(d) = item.dest.parent() {
-            std::fs::create_dir_all(d).with_context(|| format!("{}", d.display()))?;
+            if sink.is_none() {
+                continue;
+            }
         }
         let (part, done_path) = part_paths(&item.dest);
+        // A complete destination is read in `chunk` ranges into the sink.
+        let ranges = ranges || present;
         let n_chunks = if ranges {
             size.div_ceil(chunk).max(1)
         } else {
             1
         };
         // Ranges recorded by an earlier attempt, if its .part is still the right size.
-        let done = if ranges {
+        let done = if present {
+            (0..n_chunks).collect()
+        } else if ranges && disk {
             recorded_ranges(&item.dest, size, chunk)
         } else {
             HashSet::new()
         };
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&part)
-            .with_context(|| format!("{}", part.display()))?;
-        file.set_len(if size == u64::MAX { 0 } else { size })?;
-        if done.is_empty() {
-            let _ = std::fs::remove_file(&done_path);
+        let (file, done_log) = if disk && !present {
+            if let Some(d) = item.dest.parent() {
+                std::fs::create_dir_all(d).with_context(|| format!("{}", d.display()))?;
+            }
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&part)
+                .with_context(|| format!("{}", part.display()))?;
+            file.set_len(if size == u64::MAX { 0 } else { size })?;
+            if done.is_empty() {
+                let _ = std::fs::remove_file(&done_path);
+            }
+            let done_log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&done_path)?;
+            (Some(file), Some(Mutex::new(done_log)))
+        } else {
+            (None, None)
+        };
+        if let Some(k) = &sink {
+            k.begin(index, (size != u64::MAX).then_some(size))?;
         }
-        let done_log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&done_path)?;
         let idx = files.len();
         let mut missing = 0u64;
         for i in 0..n_chunks {
-            if done.contains(&i) {
+            let local = done.contains(&i);
+            if local && sink.is_none() {
                 continue;
             }
             let offset = i * chunk;
@@ -806,8 +870,11 @@ fn fetch_pass(items: &[Item], opts: &Options) -> Result<Stats> {
                 index: i,
                 offset,
                 len,
+                local,
             });
-            todo_bytes += if len == u64::MAX { 0 } else { len };
+            if !local {
+                todo_bytes += if len == u64::MAX { 0 } else { len };
+            }
             missing += 1;
         }
         files.push(FileState {
@@ -815,12 +882,13 @@ fn fetch_pass(items: &[Item], opts: &Options) -> Result<Stats> {
             item: item.clone(),
             size,
             ranges,
-            ranges_seen: AtomicBool::new(probed),
+            ranges_seen: AtomicBool::new(probed || present),
             ranges_ignored: AtomicBool::new(false),
             part,
             done_path,
             file,
-            done_log: Mutex::new(done_log),
+            done_log,
+            present,
             remaining: AtomicU64::new(missing),
         });
     }
@@ -833,6 +901,7 @@ fn fetch_pass(items: &[Item], opts: &Options) -> Result<Stats> {
     let files = Arc::new(files);
     let queue = Arc::new(Mutex::new(jobs));
     let moved = Arc::new(AtomicU64::new(0));
+    let fed = Arc::new(AtomicU64::new(0));
     let pace = Arc::new(Pace::new(opts.slow_after_s));
     let inflight: Arc<Mutex<Vec<Arc<Piece>>>> = Arc::new(Mutex::new(Vec::new()));
     let splits = Arc::new(AtomicU64::new(0));
@@ -860,10 +929,11 @@ fn fetch_pass(items: &[Item], opts: &Options) -> Result<Stats> {
     });
     let workers: Vec<_> = (0..opts.jobs.max(1))
         .map(|_| {
-            let (files, queue, moved, failed, agent, pace, inflight, splits, opts) = (
+            let (files, queue, moved, fed, failed, agent, pace, inflight, splits, opts) = (
                 files.clone(),
                 queue.clone(),
                 moved.clone(),
+                fed.clone(),
                 failed.clone(),
                 agent.clone(),
                 pace.clone(),
@@ -912,7 +982,8 @@ fn fetch_pass(items: &[Item], opts: &Options) -> Result<Stats> {
                     let mut attempt = 0;
                     let r = loop {
                         attempt += 1;
-                        match transfer(&agent, f, &piece, &mut buf, &moved, &pace, &opts) {
+                        let counter = if piece.range.local { &fed } else { &moved };
+                        match transfer(&agent, f, &piece, &mut buf, counter, &pace, &opts) {
                             Ok(()) => break Ok(()),
                             Err(_) if opts.cancelled() => break Err(None),
                             Err(e) if attempt < retries_for(f) => {
@@ -957,6 +1028,7 @@ fn fetch_pass(items: &[Item], opts: &Options) -> Result<Stats> {
         bail!("transfer cancelled");
     }
     stats.moved_bytes = moved.load(Ordering::SeqCst);
+    stats.fed_bytes = fed.load(Ordering::SeqCst);
     stats.slow_restarts = pace.cuts.load(Ordering::SeqCst);
     stats.splits = splits.load(Ordering::SeqCst);
     stats.seconds = t0.elapsed().as_secs_f64();
@@ -975,6 +1047,8 @@ fn write_buf(chunk: u64) -> usize {
 struct RangeState {
     file: usize,
     index: u64,
+    /// Read from disk into the sink: not recorded or reported again.
+    local: bool,
     /// Pieces not yet complete.
     pending: AtomicU64,
     /// Bytes the pieces wrote (an unsized stream's length).
@@ -987,11 +1061,15 @@ impl RangeState {
         if self.pending.fetch_sub(1, Ordering::SeqCst) != 1 {
             return Ok(());
         }
-        writeln!(f.done_log.lock().unwrap(), "{}", self.index)?;
-        opts.emit(Event::Range {
-            item: f.index,
-            bytes: self.written.load(Ordering::SeqCst),
-        });
+        if !self.local {
+            if let Some(log) = &f.done_log {
+                writeln!(log.lock().unwrap(), "{}", self.index)?;
+            }
+            opts.emit(Event::Range {
+                item: f.index,
+                bytes: self.written.load(Ordering::SeqCst),
+            });
+        }
         // A cancelled run leaves a fully recorded file to the next one.
         if f.remaining.fetch_sub(1, Ordering::SeqCst) == 1 && !opts.cancelled() {
             finish(f, opts)?;
@@ -1031,13 +1109,17 @@ impl Piece {
             range: Arc::new(RangeState {
                 file: job.file,
                 index: job.index,
+                local: job.local,
                 pending: AtomicU64::new(1),
                 written: AtomicU64::new(0),
             }),
             span: Mutex::new(Span {
                 pos: job.offset,
                 end,
-                splittable: f.ranges && f.ranges_seen.load(Ordering::Relaxed) && end != u64::MAX,
+                splittable: !job.local
+                    && f.ranges
+                    && f.ranges_seen.load(Ordering::Relaxed)
+                    && end != u64::MAX,
                 get_start: Instant::now(),
                 first_byte: None,
                 got: 0,
@@ -1257,7 +1339,14 @@ fn transfer(
             let s = piece.span.lock().unwrap();
             (s.pos, (n as u64).min(s.end - s.pos) as usize)
         };
-        f.file.write_all_at(&buf[..w], at)?;
+        if !piece.range.local
+            && let Some(file) = &f.file
+        {
+            file.write_all_at(&buf[..w], at)?;
+        }
+        if let Some(k) = &opts.sink {
+            k.write(f.index, at, &buf[..w])?;
+        }
         moved.fetch_add(w as u64, Ordering::Relaxed);
         piece.range.written.fetch_add(w as u64, Ordering::Relaxed);
         let mut s = piece.span.lock().unwrap();
@@ -1269,7 +1358,11 @@ fn transfer(
         let s = piece.span.lock().unwrap();
         (s.pos < s.end).then(|| (s.end - s.pos).min(buf_len as u64) as usize)
     };
-    match &f.item.src {
+    let local = piece
+        .range
+        .local
+        .then(|| Source::Path(f.local_src().to_path_buf()));
+    match local.as_ref().unwrap_or(&f.item.src) {
         Source::Path(p) => {
             let src = File::open(p).with_context(|| format!("{}", p.display()))?;
             while let Some(want) = block(buf.len()) {
@@ -1405,23 +1498,61 @@ impl Read for ReadAt<'_> {
 /// A mismatch removes the part file and its record (the next run starts the
 /// file over) and fails the item.
 fn finish(f: &FileState, opts: &Options) -> Result<()> {
-    f.file.sync_all()?;
+    if f.present {
+        // Complete on disk before this call: only the sink is new.
+        if let Some(k) = &opts.sink {
+            k.complete(f.index)?;
+        }
+        return Ok(());
+    }
+    if let Some(file) = &f.file {
+        file.sync_all()?;
+    }
     if let Some(want) = &f.item.sha256 {
         opts.emit(Event::Verifying { item: f.index });
-        let got = sha256_file(&f.part)?;
+        let got = match (&f.file, &opts.sink) {
+            (Some(_), _) => sha256_file(&f.part)?,
+            (None, Some(k)) => sha256_sink(k.as_ref(), f.index, f.size)?,
+            (None, None) => unreachable!("disk off needs a sink"),
+        };
         if !got.eq_ignore_ascii_case(want) {
-            let _ = std::fs::remove_file(&f.part);
-            let _ = std::fs::remove_file(&f.done_path);
+            if f.file.is_some() {
+                let _ = std::fs::remove_file(&f.part);
+                let _ = std::fs::remove_file(&f.done_path);
+            }
             bail!(
                 "sha256 {got}, expected {}; the download was removed",
                 want.to_ascii_lowercase()
             );
         }
     }
-    std::fs::rename(&f.part, &f.item.dest).with_context(|| format!("{}", f.item.dest.display()))?;
-    let _ = std::fs::remove_file(&f.done_path);
+    if let Some(k) = &opts.sink {
+        k.complete(f.index)?;
+    }
+    if f.file.is_some() {
+        std::fs::rename(&f.part, &f.item.dest)
+            .with_context(|| format!("{}", f.item.dest.display()))?;
+        let _ = std::fs::remove_file(&f.done_path);
+    }
     opts.emit(Event::Done { item: f.index });
     Ok(())
+}
+
+/// The SHA-256 of `size` bytes of `item`, read back from a sink in 4 MiB blocks.
+pub fn sha256_sink(sink: &dyn Sink, item: usize, size: u64) -> Result<String> {
+    if size == u64::MAX {
+        bail!("an unsized stream cannot be hashed from its sink");
+    }
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; (4 << 20).min(size as usize).max(1)];
+    let mut at = 0u64;
+    while at < size {
+        let n = (size - at).min(buf.len() as u64) as usize;
+        sink.read(item, at, &mut buf[..n])?;
+        h.update(&buf[..n]);
+        at += n as u64;
+    }
+    Ok(format!("{:x}", h.finalize()))
 }
 
 /// The range indexes an earlier [`fetch`] recorded for `dest` (a file of
