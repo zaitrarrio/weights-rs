@@ -90,6 +90,16 @@ Options for every subcommand:
   included (repeatable), e.g. `-H "Authorization: Bearer $TOKEN"`. Values
   are never logged; ureq does not forward `Authorization` across a redirect.
 
+- `--gpu N` also copies every file into CUDA device N's memory as it
+  arrives: each block goes from a pinned staging buffer with an asynchronous
+  copy on that buffer's own stream, so the copies overlap the network.
+  Files already on disk, and ranges recorded by an earlier run, are read from
+  disk into the GPU. `--no-disk` writes nothing under DEST, so there is no
+  resume. `--verify-gpu` reads every file that has a SHA-256 back from the
+  GPU and checks it. The driver is loaded at run time (`libcuda.so.1`), which
+  a static musl binary cannot do: use a glibc build (`cargo build --release`
+  on Linux).
+
 On a fresh GPU box (no Rust toolchain), boot scripts download the prebuilt
 static binary instead of building it.
 
@@ -99,6 +109,13 @@ scripts download. Versions and release notes come from Conventional Commit PR ti
 (`feat:`, `fix:`, `perf:`, `!` for breaking) through semantic-release.
 
 ## Library
+
+A `weights::Sink` (`Options::sink`) receives every block at its offset in its
+file, from the worker threads; `Options::disk = false` makes it the only
+destination. `weights::MemSink` keeps files in host memory.
+`weights::cuda::CudaSink` puts each file in one device allocation, its own
+or one given with `target(item, ptr, len)`. That allocation is on the
+device's primary context, and `take()` hands the allocations on.
 
 ```rust
 let items = weights::read_plan(Path::new("plan.txt"), Some(Path::new("/w")))?;

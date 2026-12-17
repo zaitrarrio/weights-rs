@@ -91,6 +91,23 @@ State and invariants only.
   (each once, with its bytes, however many pieces or attempts wrote them),
   hashing and renames. A written block stays written: a retry or a cut asks
   for the rest of its piece only.
+- Sinks (`Options::sink`, `sink.rs`): every written block also goes to the
+  sink at its file offset (fetched blocks and tail-split pieces alike). With a
+  sink, a destination already complete and the ranges recorded in
+  `DEST.part.done` are read from disk into it (`Stats::fed_bytes`, no
+  `Event::Range`), so a sink always ends up holding every byte.
+  `Options::disk` off (sink required): nothing under `DEST`, nothing
+  recorded, the SHA-256 read back through `Sink::read`. `CudaSink`
+  (`cuda.rs`): `libcuda.so.1` loaded with `dlopen` (no CUDA to build; a
+  static musl binary cannot load it, so GPU use needs a glibc build), the
+  primary context, one device allocation per item (or the caller's
+  `target`), pinned staging slots with one stream each (a slot is reused
+  after its stream syncs), `complete` waits for the item's copies. CLI
+  `--gpu N [--no-disk] [--verify-gpu]`. `tests/cuda.rs` runs only where a
+  driver is installed. Run on an RTX PRO 6000 Server Edition
+  (`docs/runs/2026-12-17-runpod-pro6000-gpu-sink`): 90.47 GB from R2 into
+  VRAM byte-exact (26 / 26 SHA-256s from the GPU), no slower than disk on a
+  0.19 GB/s route; files on disk into VRAM at 8.5 GB/s (warm page cache).
 - Presigned GETs cannot be HEADed: sizes come from a `Range: bytes=0-0` GET
   (`Content-Range` total). A server that ignores ranges is read in one
   stream; with no `Content-Length`, to its end. A planned file within one
